@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "crates/sigil-server",
+    "crates/sigil-client",
+    "crates/sigil",
+    "crates/sigil-adapter",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Sigil Contributors"]
+license = "MIT"
+repository = "https://github.com/sigil-labs/sigil"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+reqwest = { version = "0.12", features = ["json"] }
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+chrono = { version = "0.4", features = ["serde"] }

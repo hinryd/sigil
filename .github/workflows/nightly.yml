@@ -1,0 +1,93 @@
+name: nightly
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: sigil-nightly-linux-x86_64.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: sigil-nightly-macos-aarch64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} --bin sigil --bin sigil-adapters
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sigil
+          cp target/${{ matrix.target }}/release/sigil dist/sigil/
+          cp target/${{ matrix.target }}/release/sigil-adapters dist/sigil/
+          cp README.md AGENTS.md dist/sigil/
+          tar -C dist -czf ${{ matrix.artifact }} sigil
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          retention-days: 7
+
+  release:
+    name: publish nightly release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Move tag
+        run: |
+          gh release delete nightly --repo ${{ github.repository }} --yes --cleanup-tag || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create nightly release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: Nightly (${{ github.sha }})
+          body: |
+            Rolling nightly build from `main` @ ${{ github.sha }}.
+
+            Binaries: `sigil`, `sigil-adapters`.
+
+            ```
+            tar -xzf <artifact>.tar.gz
+            ./sigil/sigil serve
+            ```
+          prerelease: true
+          files: artifacts/*.tar.gz
+          fail_on_unmatched_files: true
