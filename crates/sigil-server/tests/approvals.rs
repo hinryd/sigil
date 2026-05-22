@@ -1,3 +1,5 @@
+#![allow(clippy::collapsible_if)]
+
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
 use serde_json::json;
@@ -19,7 +21,9 @@ impl Provider for EditTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             return Ok(Message::assistant("done", Vec::new()));
         }
@@ -44,12 +48,15 @@ impl Provider for EditTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             let chunk = ProviderChunk {
                 delta: Some("done".to_string()),
                 tool_call_delta: None,
                 finish_reason: Some("stop".to_string()),
+                usage: None,
             };
             return Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed());
         }
@@ -69,6 +76,7 @@ impl Provider for EditTriggerProvider {
                 ),
             }),
             finish_reason: Some("tool_calls".to_string()),
+            usage: None,
         };
         Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed())
     }
@@ -84,7 +92,9 @@ impl Provider for ShellTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             return Ok(Message::assistant("done", Vec::new()));
         }
@@ -107,12 +117,15 @@ impl Provider for ShellTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             let chunk = ProviderChunk {
                 delta: Some("done".to_string()),
                 tool_call_delta: None,
                 finish_reason: Some("stop".to_string()),
+                usage: None,
             };
             return Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed());
         }
@@ -130,6 +143,7 @@ impl Provider for ShellTriggerProvider {
                 ),
             }),
             finish_reason: Some("tool_calls".to_string()),
+            usage: None,
         };
         Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed())
     }
@@ -145,7 +159,9 @@ impl Provider for ReadFileTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             return Ok(Message::assistant("done", Vec::new()));
         }
@@ -168,12 +184,15 @@ impl Provider for ReadFileTriggerProvider {
         if call
             .messages
             .iter()
-            .last().map(|m| m.role == sigil_server::agent::Role::Tool).unwrap_or(false)
+            .last()
+            .map(|m| m.role == sigil_server::agent::Role::Tool)
+            .unwrap_or(false)
         {
             let chunk = ProviderChunk {
                 delta: Some("done".to_string()),
                 tool_call_delta: None,
                 finish_reason: Some("stop".to_string()),
+                usage: None,
             };
             return Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed());
         }
@@ -191,6 +210,7 @@ impl Provider for ReadFileTriggerProvider {
                 ),
             }),
             finish_reason: Some("tool_calls".to_string()),
+            usage: None,
         };
         Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed())
     }
@@ -224,6 +244,7 @@ impl Provider for DelayedStreamProvider {
                 } else {
                     None
                 },
+                usage: None,
             };
             Some((Ok(chunk), state + 1))
         });

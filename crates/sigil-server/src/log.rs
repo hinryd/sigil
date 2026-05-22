@@ -114,8 +114,10 @@ impl Visit for JsonVisitor {
         if field.name() == "message" {
             self.message = Some(formatted);
         } else {
-            self.fields
-                .insert(field.name().to_string(), serde_json::Value::String(formatted));
+            self.fields.insert(
+                field.name().to_string(),
+                serde_json::Value::String(formatted),
+            );
         }
     }
 }

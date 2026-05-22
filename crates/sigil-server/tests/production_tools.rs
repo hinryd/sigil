@@ -1,3 +1,5 @@
+#![allow(unused_imports)]
+
 use serde_json::json;
 use sigil_server::policy::{Policy, get_home_dir};
 use sigil_server::{

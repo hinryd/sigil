@@ -1,14 +1,15 @@
-use std::sync::Arc;
-use tokio::sync::broadcast;
-use sigil_server::{
-    LogBus, ProviderRegistry, Runtime, Store, ToolRegistry, Message, Provider, ProviderCall, ProviderChunk,
-};
-use sigil_client::{
-    Client, CreateAgent, CreateProvider, StreamMessage,
-};
-use serde_json::json;
+#![allow(clippy::collapsible_if)]
+
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
+use serde_json::json;
+use sigil_client::{Client, CreateAgent, StreamMessage};
+use sigil_server::{
+    LogBus, Message, Provider, ProviderCall, ProviderChunk, ProviderRegistry, Runtime, Store,
+    ToolRegistry,
+};
+use std::sync::Arc;
+use tokio::sync::broadcast;
 
 struct CancelProvider;
 
@@ -18,23 +19,34 @@ impl Provider for CancelProvider {
         Ok(Message::assistant("done", vec![]))
     }
 
-    async fn stream(&self, _call: ProviderCall) -> anyhow::Result<BoxStream<'static, anyhow::Result<ProviderChunk>>> {
+    async fn stream(
+        &self,
+        _call: ProviderCall,
+    ) -> anyhow::Result<BoxStream<'static, anyhow::Result<ProviderChunk>>> {
         // Sleep a bit and return a chunk, then sleep more to allow cancellation to hit us
         let s = futures_util::stream::unfold(0, |step| async move {
             if step == 0 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-                Some((Ok(ProviderChunk {
-                    delta: Some("hello".to_string()),
-                    tool_call_delta: None,
-                    finish_reason: None,
-                }), 1))
+                Some((
+                    Ok(ProviderChunk {
+                        delta: Some("hello".to_string()),
+                        tool_call_delta: None,
+                        finish_reason: None,
+                        usage: None,
+                    }),
+                    1,
+                ))
             } else if step == 1 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-                Some((Ok(ProviderChunk {
-                    delta: Some(" world".to_string()),
-                    tool_call_delta: None,
-                    finish_reason: Some("stop".to_string()),
-                }), 2))
+                Some((
+                    Ok(ProviderChunk {
+                        delta: Some(" world".to_string()),
+                        tool_call_delta: None,
+                        finish_reason: Some("stop".to_string()),
+                        usage: None,
+                    }),
+                    2,
+                ))
             } else {
                 None
             }
@@ -45,9 +57,11 @@ impl Provider for CancelProvider {
 
 async fn start_test_server() -> (String, Arc<Runtime>, String) {
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let token = store.mint_auth_token(Some("test-token".to_string())).unwrap();
+    let token = store
+        .mint_auth_token(Some("test-token".to_string()))
+        .unwrap();
     let providers = Arc::new(ProviderRegistry::new());
-    
+
     // Insert CancelProvider into registry
     providers.insert("cancel-prov", Arc::new(CancelProvider));
 
@@ -72,15 +86,18 @@ async fn test_ws_cancel() {
     let (url, _runtime, token) = start_test_server().await;
     let client = Client::new(url, Some(token));
 
-    client.create_agent(&CreateAgent {
-        id: Some("cancel-agent".to_string()),
-        name: "Cancel Agent".to_string(),
-        system_prompt: "cancel me".to_string(),
-        provider_id: "cancel-prov".to_string(),
-        model: "cancel".to_string(),
-        tool_allowlist: vec![],
-        policy: json!({}),
-    }).await.unwrap();
+    client
+        .create_agent(&CreateAgent {
+            id: Some("cancel-agent".to_string()),
+            name: "Cancel Agent".to_string(),
+            system_prompt: "cancel me".to_string(),
+            provider_id: "cancel-prov".to_string(),
+            model: "cancel".to_string(),
+            tool_allowlist: vec![],
+            policy: json!({}),
+        })
+        .await
+        .unwrap();
 
     let mut stream = client.open_stream().await.unwrap();
     stream.subscribe("events", Some(0)).await.unwrap();
@@ -89,7 +106,10 @@ async fn test_ws_cancel() {
     let _sub = stream.next().await.unwrap().unwrap();
 
     // Invoke
-    stream.invoke("cancel-agent", None, "start", json!({})).await.unwrap();
+    stream
+        .invoke("cancel-agent", None, "start", json!({}))
+        .await
+        .unwrap();
 
     // Read agent_invoked to get run_id
     let mut run_id = String::new();
@@ -104,9 +124,14 @@ async fn test_ws_cancel() {
 
     // Wait a tiny bit and send Cancel command
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    
+
     // We send raw cancel command via stream
-    stream.send(&sigil_client::Command::Cancel { run_id: run_id.clone() }).await.unwrap();
+    stream
+        .send(&sigil_client::Command::Cancel {
+            run_id: run_id.clone(),
+        })
+        .await
+        .unwrap();
 
     // Read events and assert we receive "run_failed" with "cancelled" error
     let mut cancelled = false;
@@ -123,5 +148,8 @@ async fn test_ws_cancel() {
         }
     }
 
-    assert!(cancelled, "expected run to be cancelled and emit run_failed with cancelled error");
+    assert!(
+        cancelled,
+        "expected run to be cancelled and emit run_failed with cancelled error"
+    );
 }

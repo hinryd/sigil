@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio;
-use tokio::io::AsyncReadExt;
+
 use tokio_util::sync::CancellationToken;
 
 pub struct RunContext {
@@ -196,10 +196,10 @@ impl Tool for WriteFileTool {
         }
         let uuid = uuid::Uuid::new_v4().to_string();
         let tmp_path = path.with_extension(format!("tmp.{}", uuid));
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(&tmp_path, content.as_bytes()).await?;
         if let Err(e) = tokio::fs::rename(&tmp_path, &path).await {

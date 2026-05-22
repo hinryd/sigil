@@ -86,7 +86,7 @@ async fn test_ws_pubsub() {
     // Collect and assert ordered events:
     let mut event_types = Vec::new();
     let mut session_id = String::new();
-    while event_types.len() < 8 {
+    while event_types.len() < 9 {
         if let Some(Ok(StreamMessage::Event { data, .. })) = stream.next().await {
             session_id = data.session_id.clone();
             event_types.push(data.kind);
@@ -103,6 +103,7 @@ async fn test_ws_pubsub() {
             "assistant_delta",
             "assistant_delta",
             "assistant_delta",
+            "provider_usage",
             "run_finished"
         ]
     );

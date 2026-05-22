@@ -53,20 +53,92 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
-        if let Some(parent) = path_ref.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let db = Connection::open(path_ref)?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db: Mutex::new(db) })
+        let store = Self { db: Mutex::new(db) };
+        store.migrate()?;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db: Mutex::new(db) })
+        let store = Self { db: Mutex::new(db) };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Run pending schema migrations.
+    #[allow(clippy::redundant_closure_call)]
+    pub fn migrate(&self) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap_or(0);
+        if version < 1 {
+            // Version 1: initial schema (handled by SCHEMA const)
+            db.pragma_update(None, "user_version", 1)?;
+        }
+        // Future migrations:
+        // if version < 2 { ... db.pragma_update(None, "user_version", &2)?; }
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let db = self.db.lock().expect("store lock poisoned");
+        Ok(db
+            .query_row(
+                "select value from settings where key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        db.execute(
+            "insert into settings (key, value) values (?1, ?2) on conflict(key) do update set value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn backup(&self, path: impl AsRef<Path>) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        db.execute_batch(&format!(
+            "VACUUM INTO '{}'",
+            path_ref.display().to_string().replace('\'', "\\''")
+        ))?;
+        Ok(())
+    }
+
+    pub fn vacuum(&self) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        db.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
+    pub fn cleanup_deltas(&self, retention_hours: i64) -> Result<usize> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(retention_hours);
+        let cutoff_str = cutoff.to_rfc3339();
+        let count = db.execute(
+            "delete from events where kind = 'assistant_delta' and created_at < ?1",
+            params![cutoff_str],
+        )?;
+        Ok(count)
     }
 
     pub fn append_event(&self, event: AgentEvent) -> Result<StoredEvent> {

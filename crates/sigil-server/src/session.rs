@@ -88,5 +88,8 @@ pub fn session_events(store: &Store, session_id: &str) -> Result<Vec<StoredEvent
 }
 
 fn string_field(payload: &Value, key: &str) -> Option<String> {
-    payload.get(key).and_then(Value::as_str).map(|s| s.to_string())
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
 }

@@ -1,3 +1,5 @@
+#![allow(unused_imports)]
+
 use serde_json::json;
 use sigil_client::{Client, CreateAgent, CreateProvider, StreamMessage};
 use sigil_server::{AgentEvent, Event, LogBus, ProviderRegistry, Runtime, Store, ToolRegistry};

@@ -1,5 +1,5 @@
-use crate::agent::{Message, ProviderCall, Role, ToolRequest};
 use super::{ProviderChunk, ToolCallDelta, Usage};
+use crate::agent::{Message, ProviderCall, Role, ToolRequest};
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -82,7 +82,7 @@ pub fn parse_sse_chunk(line: &str) -> Result<Option<ProviderChunk>> {
 
     let tool_call_delta = choice["delta"]["tool_calls"]
         .as_array()
-        .and_then(|arr| arr.get(0))
+        .and_then(|arr| arr.first())
         .map(|tc| {
             let index = tc["index"].as_u64().unwrap_or(0) as u32;
             let id = tc["id"].as_str().map(String::from);
@@ -96,10 +96,20 @@ pub fn parse_sse_chunk(line: &str) -> Result<Option<ProviderChunk>> {
             }
         });
 
+    let usage = chunk_val.get("usage").and_then(|u| {
+        let prompt_tokens = u.get("prompt_tokens")?.as_u64()? as u32;
+        let completion_tokens = u.get("completion_tokens")?.as_u64()? as u32;
+        Some(Usage {
+            prompt_tokens,
+            completion_tokens,
+        })
+    });
+
     Ok(Some(ProviderChunk {
         delta,
         tool_call_delta,
         finish_reason,
+        usage,
     }))
 }
 

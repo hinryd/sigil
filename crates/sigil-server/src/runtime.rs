@@ -41,6 +41,12 @@ pub struct ApprovalRegistry {
     pub pending: Mutex<HashMap<String, ApprovalRecord>>,
 }
 
+impl Default for ApprovalRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ApprovalRegistry {
     pub fn new() -> Self {
         Self {
@@ -197,12 +203,45 @@ impl Runtime {
         &self.tools
     }
 
+    pub fn emit_event(&self, event: AgentEvent) -> Result<StoredEvent> {
+        let stored = self.store.append_event(event)?;
+        let _ = self.bus.send(stored.clone());
+        Ok(stored)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<StoredEvent> {
         self.bus.subscribe()
     }
 
     pub fn logs(&self) -> &Arc<LogBus> {
         &self.logs
+    }
+
+    #[allow(clippy::collapsible_if)]
+    pub fn start_retention_cleanup(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                if let Ok(Some(hours_str)) = this.store.get_setting("delta_retention_hours") {
+                    if let Ok(hours) = hours_str.parse::<i64>()
+                        && hours > 0
+                    {
+                        match this.store.cleanup_deltas(hours) {
+                            Ok(count) => {
+                                if count > 0 {
+                                    tracing::info!(
+                                        count,
+                                        "cleaned up delta events older than {hours}h"
+                                    );
+                                }
+                            }
+                            Err(e) => tracing::warn!(?e, "delta retention cleanup failed"),
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn sink(&self) -> Arc<dyn EventSink> {

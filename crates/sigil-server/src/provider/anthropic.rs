@@ -1,5 +1,5 @@
-use crate::agent::{Message, Provider, ProviderCall};
 use super::ProviderChunk;
+use crate::agent::{Message, Provider, ProviderCall};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
@@ -12,7 +12,10 @@ impl Provider for AnthropicProvider {
         Err(anyhow!("provider not implemented"))
     }
 
-    async fn stream(&self, _call: ProviderCall) -> Result<BoxStream<'static, Result<ProviderChunk>>> {
+    async fn stream(
+        &self,
+        _call: ProviderCall,
+    ) -> Result<BoxStream<'static, Result<ProviderChunk>>> {
         Err(anyhow!("provider not implemented"))
     }
 }

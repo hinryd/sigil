@@ -91,6 +91,23 @@ enum Command {
     },
     /// Reject a pending tool call request.
     Reject { approval_id: String },
+    /// Database store operations.
+    Store {
+        #[command(subcommand)]
+        action: StoreAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum StoreAction {
+    /// Backup the database to a file.
+    Backup { path: PathBuf },
+    /// Vacuum (compact) the database.
+    Vacuum,
+    /// Set a configuration setting.
+    Set { key: String, value: String },
+    /// Get a configuration setting.
+    Get { key: String },
 }
 
 #[derive(Parser, Debug)]
@@ -310,6 +327,7 @@ async fn main() -> Result<()> {
         Command::Logs { level } => logs_cmd(&client, &level).await,
         Command::Session { action } => session_cmd(&client, action).await,
         Command::Events { after, limit } => print_json(&client.events(after, limit).await?),
+        Command::Store { action } => store_cmd(&client, action).await,
         Command::Approve {
             approval_id,
             scope,
@@ -390,17 +408,19 @@ async fn invoke(client: &Client, agent: &str, session: Option<&str>, message: &s
     while let Some(message) = stream.next().await {
         let message = message?;
         match message {
-            StreamMessage::Subscribed { .. } | StreamMessage::Unsubscribed { .. } => {}
+            StreamMessage::Subscribed { .. }
+            | StreamMessage::Unsubscribed { .. }
+            | StreamMessage::Lagged { .. } => {}
             StreamMessage::Error { error } => return Err(anyhow!("server error: {error}")),
             StreamMessage::Log { .. } => {}
             StreamMessage::Event { data: event, .. } => {
                 if our_run_id.is_none() && event.kind == "agent_invoked" {
                     our_run_id = Some(event.run_id.clone());
                 }
-                if let Some(rid) = our_run_id.as_deref() {
-                    if event.run_id != rid {
-                        continue;
-                    }
+                if let Some(rid) = our_run_id.as_deref()
+                    && event.run_id != rid
+                {
+                    continue;
                 }
 
                 if in_delta && event.kind != "assistant_delta" {
@@ -747,10 +767,10 @@ fn read_token_file(explicit: Option<&std::path::Path>) -> Option<String> {
 }
 
 fn write_token_file(path: &std::path::Path, token: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, token)?;
     #[cfg(unix)]
@@ -761,6 +781,33 @@ fn write_token_file(path: &std::path::Path, token: &str) -> Result<()> {
         std::fs::set_permissions(path, perms)?;
     }
     Ok(())
+}
+
+async fn store_cmd(client: &Client, action: StoreAction) -> Result<()> {
+    match action {
+        StoreAction::Backup { path } => {
+            client.store_backup(&path.display().to_string()).await?;
+            println!("database backed up to {}", path.display());
+            Ok(())
+        }
+        StoreAction::Vacuum => {
+            client.store_vacuum().await?;
+            println!("database vacuumed");
+            Ok(())
+        }
+        StoreAction::Set { key, value } => {
+            client.set_setting(&key, &value).await?;
+            println!("setting {key} = {value}");
+            Ok(())
+        }
+        StoreAction::Get { key } => {
+            match client.get_setting(&key).await? {
+                Some(value) => println!("{value}"),
+                None => println!("(not set)"),
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn approve_cmd(

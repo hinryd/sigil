@@ -67,6 +67,22 @@ pub enum Event {
     ServerError {
         error: String,
     },
+    ProviderUsage {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        model: String,
+        run_id: String,
+    },
+    AdapterEnabled {
+        id: String,
+        kind: String,
+    },
+    AdapterDisabled {
+        id: String,
+    },
+    AdapterUpdated {
+        id: String,
+    },
 }
 
 impl AgentEvent {
@@ -110,6 +126,10 @@ impl Event {
             Self::ApprovalResolved { .. } => "approval_resolved",
             Self::AgentInvoked { .. } => "agent_invoked",
             Self::AgentDelegated { .. } => "agent_delegated",
+            Self::ProviderUsage { .. } => "provider_usage",
+            Self::AdapterEnabled { .. } => "adapter_enabled",
+            Self::AdapterDisabled { .. } => "adapter_disabled",
+            Self::AdapterUpdated { .. } => "adapter_updated",
             Self::ServerError { .. } => "server_error",
         }
     }
@@ -165,6 +185,27 @@ impl Event {
             } => {
                 json!({ "from_agent": from_agent, "to_agent": to_agent, "message": message })
             }
+            Self::ProviderUsage {
+                prompt_tokens,
+                completion_tokens,
+                model,
+                run_id,
+            } => json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "model": model,
+                "run_id": run_id,
+            }),
+            Self::AdapterEnabled { id, kind } => json!({
+                "id": id,
+                "kind": kind,
+            }),
+            Self::AdapterDisabled { id } => json!({
+                "id": id,
+            }),
+            Self::AdapterUpdated { id } => json!({
+                "id": id,
+            }),
             Self::ServerError { error } => json!({ "error": error }),
         }
     }

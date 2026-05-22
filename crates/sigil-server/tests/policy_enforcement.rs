@@ -1,14 +1,15 @@
-use std::sync::Arc;
-use tokio::sync::broadcast;
-use sigil_server::{
-    LogBus, ProviderRegistry, Runtime, Store, ToolRegistry, Message, Provider, ProviderCall, ProviderChunk,
-};
-use sigil_client::{
-    Client, CreateAgent, CreateProvider, StreamMessage,
-};
-use serde_json::json;
+#![allow(clippy::collapsible_if)]
+
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
+use serde_json::json;
+use sigil_client::{Client, CreateAgent, StreamMessage};
+use sigil_server::{
+    LogBus, Message, Provider, ProviderCall, ProviderChunk, ProviderRegistry, Runtime, Store,
+    ToolRegistry,
+};
+use std::sync::Arc;
+use tokio::sync::broadcast;
 
 struct PathCheckProvider;
 
@@ -26,7 +27,10 @@ impl Provider for PathCheckProvider {
         ))
     }
 
-    async fn stream(&self, _call: ProviderCall) -> anyhow::Result<BoxStream<'static, anyhow::Result<ProviderChunk>>> {
+    async fn stream(
+        &self,
+        _call: ProviderCall,
+    ) -> anyhow::Result<BoxStream<'static, anyhow::Result<ProviderChunk>>> {
         let chunk = ProviderChunk {
             delta: None,
             tool_call_delta: Some(sigil_server::ToolCallDelta {
@@ -36,6 +40,7 @@ impl Provider for PathCheckProvider {
                 arguments: Some(json!({ "path": "/etc/passwd" }).to_string()),
             }),
             finish_reason: Some("tool_calls".to_string()),
+            usage: None,
         };
         Ok(futures_util::stream::once(async move { Ok(chunk) }).boxed())
     }
@@ -43,9 +48,11 @@ impl Provider for PathCheckProvider {
 
 async fn start_test_server() -> (String, Arc<Runtime>, String) {
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let token = store.mint_auth_token(Some("test-token".to_string())).unwrap();
+    let token = store
+        .mint_auth_token(Some("test-token".to_string()))
+        .unwrap();
     let providers = Arc::new(ProviderRegistry::new());
-    
+
     providers.insert("path-prov", Arc::new(PathCheckProvider));
 
     let tools = Arc::new(ToolRegistry::with_defaults());
@@ -70,17 +77,20 @@ async fn test_policy_allowed_paths() {
     let client = Client::new(url, Some(token));
 
     // Create an agent with allowed_paths restricted to /tmp/x
-    client.create_agent(&CreateAgent {
-        id: Some("restricted-agent".to_string()),
-        name: "Restricted Agent".to_string(),
-        system_prompt: "strict".to_string(),
-        provider_id: "path-prov".to_string(),
-        model: "strict".to_string(),
-        tool_allowlist: vec!["read_file".to_string()],
-        policy: json!({
-            "allowed_paths": ["/tmp/x"]
-        }),
-    }).await.unwrap();
+    client
+        .create_agent(&CreateAgent {
+            id: Some("restricted-agent".to_string()),
+            name: "Restricted Agent".to_string(),
+            system_prompt: "strict".to_string(),
+            provider_id: "path-prov".to_string(),
+            model: "strict".to_string(),
+            tool_allowlist: vec!["read_file".to_string()],
+            policy: json!({
+                "allowed_paths": ["/tmp/x"]
+            }),
+        })
+        .await
+        .unwrap();
 
     let mut stream = client.open_stream().await.unwrap();
     stream.subscribe("events", Some(0)).await.unwrap();
@@ -89,7 +99,10 @@ async fn test_policy_allowed_paths() {
     let _sub = stream.next().await.unwrap().unwrap();
 
     // Invoke
-    stream.invoke("restricted-agent", None, "read-passwd", json!({})).await.unwrap();
+    stream
+        .invoke("restricted-agent", None, "read-passwd", json!({}))
+        .await
+        .unwrap();
 
     // Read events, expect tool_call_failed with "path outside allowed paths"
     let mut path_rejected = false;
@@ -106,5 +119,8 @@ async fn test_policy_allowed_paths() {
         }
     }
 
-    assert!(path_rejected, "expected tool call to be rejected with path outside allowed paths");
+    assert!(
+        path_rejected,
+        "expected tool call to be rejected with path outside allowed paths"
+    );
 }

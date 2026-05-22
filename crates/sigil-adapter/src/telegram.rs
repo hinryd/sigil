@@ -82,26 +82,46 @@ impl Adapter for TelegramAdapter {
             self.config.public_url.trim_end_matches('/'),
             self.config.path
         );
-        bot.set_webhook(&webhook_url, self.config.webhook_secret.as_deref())
-            .await?;
-        tracing::info!(id = %self.id, %webhook_url, "telegram webhook registered");
+        // setWebhook with backoff 5s → 60s
+        let mut delay = Duration::from_secs(5);
+        loop {
+            match bot
+                .set_webhook(&webhook_url, self.config.webhook_secret.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(id = %self.id, %webhook_url, "telegram webhook registered");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(id = %self.id, ?delay, ?e, "setWebhook failed, retrying");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(60));
+                }
+            }
+        }
 
-        let mut event_stream = client.open_stream().await?;
-        event_stream.subscribe("events", None).await?;
-        let pending: Arc<StdMutex<HashMap<String, i64>>> = Arc::new(StdMutex::new(HashMap::new()));
+        // Use resilient stream for event reading (auto-resubscribes on lag)
+        let event_stream = client.open_stream().await?;
+        let mut resilient = event_stream.into_resilient("events", None).await;
+        // session_id -> (chat_id, optional run_id)
+        let pending: Arc<StdMutex<HashMap<String, (i64, Option<String>)>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
 
         let pending_reader = pending.clone();
         let bot_reader = bot.clone();
         let id_reader = self.id.clone();
         let reader = tokio::spawn(async move {
             use sigil_client::StreamMessage;
-            while let Some(message) = event_stream.next().await {
-                let message = match message {
-                    Ok(message) => message,
-                    Err(error) => {
-                        tracing::warn!(adapter = %id_reader, ?error, "telegram ws error");
-                        break;
+            loop {
+                let message = match resilient.next().await {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(e)) => {
+                        tracing::warn!(adapter = %id_reader, ?e, "event stream error");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
                     }
+                    None => break,
                 };
                 let event = match message {
                     StreamMessage::Event { data, .. } => data,
@@ -115,9 +135,9 @@ impl Adapter for TelegramAdapter {
                     .lock()
                     .expect("pending lock poisoned")
                     .get(&event.session_id)
-                    .copied()
+                    .map(|&(cid, _)| cid)
                 {
-                    Some(chat_id) => chat_id,
+                    Some(cid) => cid,
                     None => continue,
                 };
                 match event.kind.as_str() {
@@ -138,10 +158,49 @@ impl Adapter for TelegramAdapter {
                         let _ = bot_reader
                             .send_message(chat_id, &format!("error: {err}"))
                             .await;
-                        pending_reader
-                            .lock()
-                            .expect("pending lock poisoned")
-                            .remove(&event.session_id);
+                        let mut p = pending_reader.lock().expect("pending lock poisoned");
+                        p.remove(&event.session_id);
+                    }
+                    "approval_requested" => {
+                        let approval_id = event.payload["approval_id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let tool = event.payload["tool"].as_str().unwrap_or("").to_string();
+                        let args =
+                            serde_json::to_string(&event.payload["args"]).unwrap_or_default();
+                        let risk = event.payload["risk"].as_str().unwrap_or("high");
+
+                        let text = format!(
+                            "🛠️ Tool: {tool}\n📋 Args: {args}\n⚠️ Risk: {risk}\n\nApprove or reject?",
+                        );
+
+                        let inline_keyboard = json!({
+                            "inline_keyboard": [[
+                                {
+                                    "text": "✅ Once",
+                                    "callback_data": format!("approve_once:{approval_id}"),
+                                },
+                                {
+                                    "text": "✅ Session",
+                                    "callback_data": format!("approve_session:{approval_id}"),
+                                },
+                                {
+                                    "text": "❌ Reject",
+                                    "callback_data": format!("reject:{approval_id}"),
+                                },
+                            ]]
+                        });
+
+                        let _ = bot_reader
+                            .send_message_with_keyboard(chat_id, &text, &inline_keyboard)
+                            .await;
+                    }
+                    "agent_invoked" => {
+                        let mut p = pending_reader.lock().expect("pending lock poisoned");
+                        if let Some(entry) = p.get_mut(&event.session_id) {
+                            entry.1 = Some(event.run_id.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -180,7 +239,7 @@ struct WebhookState {
     user_id: Option<i64>,
     bot: TelegramBot,
     bindings: Arc<Bindings>,
-    pending: Arc<StdMutex<HashMap<String, i64>>>,
+    pending: Arc<StdMutex<HashMap<String, (i64, Option<String>)>>>,
     invoke: Arc<Mutex<sigil_client::EventStream>>,
 }
 
@@ -297,6 +356,63 @@ impl TelegramBot {
             .error_for_status()?;
         Ok(())
     }
+
+    async fn send_message_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_markup: &Value,
+    ) -> Result<Value> {
+        let body = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": reply_markup,
+            "parse_mode": "HTML",
+        });
+        let resp = self
+            .http
+            .post(format!("{}/bot{}/sendMessage", self.base_url, self.token))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, text: &str) -> Result<()> {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+        });
+        self.http
+            .post(format!(
+                "{}/bot{}/editMessageText",
+                self.base_url, self.token
+            ))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn answer_callback_query(&self, callback_query_id: &str, text: &str) -> Result<()> {
+        let body = json!({
+            "callback_query_id": callback_query_id,
+            "text": text,
+        });
+        self.http
+            .post(format!(
+                "{}/bot{}/answerCallbackQuery",
+                self.base_url, self.token
+            ))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -305,6 +421,22 @@ struct Update {
     message: Option<UpdateMessage>,
     #[serde(default)]
     edited_message: Option<UpdateMessage>,
+    #[serde(default)]
+    callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    id: String,
+    from: User,
+    message: Option<CallbackMessage>,
+    data: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CallbackMessage {
+    chat: Chat,
+    message_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +471,84 @@ async fn webhook(
         }
     }
 
+    // Handle callback queries (inline keyboard approval responses)
+    if let Some(cq) = update.callback_query {
+        if let Some(allowed) = state.user_id {
+            if cq.from.id != allowed {
+                let _ = state
+                    .bot
+                    .answer_callback_query(&cq.id, "unauthorized")
+                    .await;
+                return StatusCode::OK;
+            }
+        }
+        let chat_id = cq.message.as_ref().map(|m| m.chat.id).unwrap_or(0);
+        if let Some(data) = cq.data {
+            let parts: Vec<&str> = data.splitn(3, ':').collect();
+            let action = parts.first().copied().unwrap_or("");
+            let approval_id = parts.get(1).copied().unwrap_or("").to_string();
+            let message_id = cq.message.as_ref().map(|m| m.message_id).unwrap_or(0);
+
+            match action {
+                "approve_once" => {
+                    let mut stream = state.invoke.lock().await;
+                    let _ = stream
+                        .send(&sigil_client::Command::Approve {
+                            approval_id,
+                            scope: None,
+                            entry: None,
+                        })
+                        .await;
+                    drop(stream);
+                    let _ = state
+                        .bot
+                        .edit_message_text(chat_id, message_id, "✅ Approved once")
+                        .await;
+                    let _ = state.bot.answer_callback_query(&cq.id, "approved").await;
+                }
+                "approve_session" => {
+                    let mut stream = state.invoke.lock().await;
+                    let _ = stream
+                        .send(&sigil_client::Command::Approve {
+                            approval_id,
+                            scope: Some("session".to_string()),
+                            entry: None,
+                        })
+                        .await;
+                    drop(stream);
+                    let _ = state
+                        .bot
+                        .edit_message_text(chat_id, message_id, "✅ Approved for session")
+                        .await;
+                    let _ = state
+                        .bot
+                        .answer_callback_query(&cq.id, "approved for session")
+                        .await;
+                }
+                "reject" => {
+                    let mut stream = state.invoke.lock().await;
+                    let _ = stream
+                        .send(&sigil_client::Command::Reject { approval_id })
+                        .await;
+                    drop(stream);
+                    let _ = state
+                        .bot
+                        .edit_message_text(chat_id, message_id, "❌ Rejected")
+                        .await;
+                    let _ = state.bot.answer_callback_query(&cq.id, "rejected").await;
+                }
+                _ => {
+                    let _ = state
+                        .bot
+                        .answer_callback_query(&cq.id, "unknown action")
+                        .await;
+                }
+            }
+        }
+        return StatusCode::OK;
+    }
+
+    // Handle text messages
     let message = match update.message.or(update.edited_message) {
         Some(m) => m,
         None => return StatusCode::OK,
@@ -366,10 +576,48 @@ async fn webhook(
 }
 
 async fn handle_message(state: &WebhookState, chat_id: i64, text: &str) -> Result<()> {
-    if text.trim() == "/new" {
-        state.bindings.clear(chat_id)?;
-        state.bot.send_message(chat_id, "session reset").await?;
-        return Ok(());
+    let trimmed = text.trim();
+
+    match trimmed {
+        "/new" => {
+            state.bindings.clear(chat_id)?;
+            state.bot.send_message(chat_id, "session reset").await?;
+            return Ok(());
+        }
+        "/cancel" => {
+            let run_id = {
+                let pending = state.pending.lock().expect("pending lock poisoned");
+                pending.values().find_map(
+                    |(cid, rid)| {
+                        if *cid == chat_id { rid.clone() } else { None }
+                    },
+                )
+            };
+            if let Some(run_id) = run_id {
+                let mut stream = state.invoke.lock().await;
+                let _ = stream.send(&sigil_client::Command::Cancel { run_id }).await;
+                state.bot.send_message(chat_id, "run cancelled").await?;
+            } else {
+                state
+                    .bot
+                    .send_message(chat_id, "no active run to cancel")
+                    .await?;
+            }
+            return Ok(());
+        }
+        "/whoami" => {
+            state
+                .bot
+                .send_message(chat_id, &format!("chat_id: {chat_id}"))
+                .await?;
+            return Ok(());
+        }
+        "/help" => {
+            let help = "Available commands:\n/new — Reset session\n/cancel — Cancel current run\n/whoami — Show your chat info\n/help — Show this message\n\nYou can also send any text to start a conversation.";
+            state.bot.send_message(chat_id, help).await?;
+            return Ok(());
+        }
+        _ => {}
     }
 
     let session_id = match state.bindings.get(chat_id)? {
@@ -392,7 +640,7 @@ async fn handle_message(state: &WebhookState, chat_id: i64, text: &str) -> Resul
         .pending
         .lock()
         .expect("pending lock poisoned")
-        .insert(session_id.clone(), chat_id);
+        .insert(session_id.clone(), (chat_id, None));
 
     let mut stream = state.invoke.lock().await;
     stream

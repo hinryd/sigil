@@ -152,6 +152,34 @@ impl Client {
         self.delete(&format!("/tokens/{preview}")).await
     }
 
+    pub async fn store_backup(&self, path: &str) -> Result<()> {
+        self.post_json("/store/backup", &json!({ "path": path }))
+            .await
+    }
+
+    pub async fn store_vacuum(&self) -> Result<()> {
+        self.post_json::<_, Value>("/store/vacuum", &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct R {
+            value: Option<String>,
+        }
+        let r: R = self.get_json(&format!("/store/settings/{key}")).await?;
+        Ok(r.value)
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.put_json(
+            &format!("/store/settings/{key}"),
+            &json!({ "value": value }),
+        )
+        .await
+    }
+
     pub async fn open_stream(&self) -> Result<EventStream> {
         let mut url = http_to_ws(&self.base_url)? + "/ws";
         if let Some(token) = &self.token {
@@ -197,6 +225,22 @@ impl Client {
         let mut req = self
             .http
             .patch(format!("{}{}", self.base_url, path))
+            .json(body);
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = check_status(req.send().await?).await?;
+        Ok(resp.json::<T>().await?)
+    }
+
+    async fn put_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let mut req = self
+            .http
+            .put(format!("{}{}", self.base_url, path))
             .json(body);
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
@@ -340,7 +384,7 @@ pub struct EventStream {
 impl EventStream {
     pub async fn send(&mut self, command: &Command) -> Result<()> {
         let payload = serde_json::to_string(command)?;
-        self.sink.send(WsMessage::Text(payload.into())).await?;
+        self.sink.send(WsMessage::Text(payload)).await?;
         Ok(())
     }
 
@@ -401,6 +445,52 @@ impl EventStream {
             }
         }
     }
+
+    /// Subscribe to a topic, then loop forever re-subscribing on lag.
+    /// Returns an async iterator (`ResilientStream`) that yields `StreamMessage` values,
+    /// automatically re-subscribing from the last known event id when the server reports lag.
+    pub async fn into_resilient(
+        mut self,
+        topic: impl Into<String>,
+        after: impl Into<Option<i64>>,
+    ) -> ResilientStream {
+        let topic = topic.into();
+        let after = after.into();
+        let _ = self.subscribe(&topic, after).await;
+        ResilientStream {
+            stream: self,
+            topic,
+            last_known_id: after.unwrap_or(0),
+        }
+    }
+}
+
+pub struct ResilientStream {
+    stream: EventStream,
+    topic: String,
+    last_known_id: i64,
+}
+
+impl ResilientStream {
+    pub async fn next(&mut self) -> Option<Result<StreamMessage>> {
+        loop {
+            let message = self.stream.next().await?;
+            match message {
+                Ok(StreamMessage::Lagged { last_known_id, .. }) => {
+                    self.last_known_id = last_known_id;
+                    let _ = self
+                        .stream
+                        .subscribe(&self.topic, Some(last_known_id))
+                        .await;
+                }
+                other => return Some(other),
+            }
+        }
+    }
+
+    pub async fn send(&mut self, command: &Command) -> Result<()> {
+        self.stream.send(command).await
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -425,6 +515,11 @@ pub enum StreamMessage {
     Log {
         topic: String,
         data: LogMessage,
+    },
+    Lagged {
+        topic: String,
+        missed: u64,
+        last_known_id: i64,
     },
     Error {
         error: String,

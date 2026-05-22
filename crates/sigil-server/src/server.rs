@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -61,6 +61,9 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
         .route("/adapters/{id}/disable", post(disable_adapter))
         .route("/tokens", get(list_tokens).post(mint_token))
         .route("/tokens/{preview}", axum::routing::delete(revoke_token))
+        .route("/store/vacuum", post(store_vacuum))
+        .route("/store/backup", post(store_backup))
+        .route("/store/settings/{key}", get(get_setting).put(put_setting))
         .layer(middleware::from_fn_with_state(runtime.clone(), auth_layer))
         .with_state(runtime);
 
@@ -69,6 +72,7 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
 
 pub async fn serve(runtime: Arc<Runtime>, addr: SocketAddr) -> Result<()> {
     runtime.recover_interrupted()?;
+    runtime.start_retention_cleanup();
     let app = router(runtime);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
@@ -166,6 +170,7 @@ enum ClientCommand {
 struct ConnState {
     event_subs: HashMap<Topic, EventSub>,
     log_sub: Option<LogSub>,
+    last_seen_event_id: i64,
 }
 
 struct EventSub {
@@ -182,15 +187,16 @@ impl ConnState {
         Self {
             event_subs: HashMap::new(),
             log_sub: None,
+            last_seen_event_id: 0,
         }
     }
 
     fn matching_subs(&self, event: &StoredEvent) -> bool {
         for topic in topics_for_event(event) {
-            if let Some(sub) = self.event_subs.get(&topic) {
-                if event.id > sub.min_emit_id {
-                    return true;
-                }
+            if let Some(sub) = self.event_subs.get(&topic)
+                && event.id > sub.min_emit_id
+            {
+                return true;
             }
         }
         false
@@ -226,6 +232,7 @@ async fn handle_socket(runtime: Arc<Runtime>, socket: WebSocket) {
             event = events.recv() => {
                 match event {
                     Ok(event) => {
+                        state.last_seen_event_id = event.id;
                         if !state.matching_subs(&event) {
                             continue;
                         }
@@ -237,7 +244,17 @@ async fn handle_socket(runtime: Arc<Runtime>, socket: WebSocket) {
                         });
                         if send_text(&mut sender, &payload).await.is_err() { break; }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        let last_id = state.last_seen_event_id;
+                        let payload = serde_json::json!({
+                            "type": "lagged",
+                            "topic": "events",
+                            "missed": n,
+                            "last_known_id": last_id,
+                        });
+                        if send_text(&mut sender, &payload).await.is_err() { break; }
+                        tracing::warn!(missed = n, last_known_id = last_id, "ws subscriber lagged");
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -281,6 +298,7 @@ fn pick_topic_label(event: &StoredEvent, state: &ConnState) -> String {
     "events".to_string()
 }
 
+#[allow(clippy::collapsible_if)]
 async fn process_command<S>(
     runtime: &Arc<Runtime>,
     state: &mut ConnState,
@@ -860,6 +878,57 @@ async fn revoke_token(
     }
 }
 
+async fn store_vacuum(State(runtime): State<Arc<Runtime>>) -> Response {
+    match runtime.store().vacuum() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct BackupBody {
+    path: String,
+}
+
+async fn store_backup(
+    State(runtime): State<Arc<Runtime>>,
+    Json(body): Json<BackupBody>,
+) -> Response {
+    match runtime.store().backup(&body.path) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+#[derive(Serialize)]
+struct SettingResponse {
+    key: String,
+    value: Option<String>,
+}
+
+async fn get_setting(State(runtime): State<Arc<Runtime>>, Path(key): Path<String>) -> Response {
+    match runtime.store().get_setting(&key) {
+        Ok(value) => Json(SettingResponse { key, value }).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct PutSettingBody {
+    value: String,
+}
+
+async fn put_setting(
+    State(runtime): State<Arc<Runtime>>,
+    Path(key): Path<String>,
+    Json(body): Json<PutSettingBody>,
+) -> Response {
+    match runtime.store().set_setting(&key, &body.value) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
 fn server_error<E: std::fmt::Display>(error: E) -> Response {
     let payload = serde_json::json!({ "error": error.to_string() });
     (StatusCode::INTERNAL_SERVER_ERROR, Json(payload)).into_response()
@@ -911,6 +980,17 @@ async fn create_adapter(
     };
     if let Err(error) = runtime.store().upsert_adapter(&record) {
         return server_error(error);
+    }
+    if record.enabled {
+        let _ = runtime.emit_event(crate::event::AgentEvent::new(
+            "",
+            "",
+            &record.id,
+            crate::event::Event::AdapterEnabled {
+                id: record.id.clone(),
+                kind: record.kind.clone(),
+            },
+        ));
     }
     Json(AdapterView::from(&record)).into_response()
 }
@@ -970,6 +1050,14 @@ async fn update_adapter(
     if let Err(error) = runtime.store().upsert_adapter(&record) {
         return server_error(error);
     }
+    let _ = runtime.emit_event(crate::event::AgentEvent::new(
+        "",
+        "",
+        &record.id,
+        crate::event::Event::AdapterUpdated {
+            id: record.id.clone(),
+        },
+    ));
     Json(AdapterView::from(&record)).into_response()
 }
 
@@ -994,11 +1082,26 @@ async fn disable_adapter(State(runtime): State<Arc<Runtime>>, Path(id): Path<Str
 
 async fn set_adapter_enabled(runtime: &Runtime, id: &str, enabled: bool) -> Response {
     match runtime.store().set_adapter_enabled(id, enabled) {
-        Ok(true) => match runtime.store().get_adapter(id) {
-            Ok(Some(record)) => Json(AdapterView::from(&record)).into_response(),
-            Ok(None) => StatusCode::NOT_FOUND.into_response(),
-            Err(error) => server_error(error),
-        },
+        Ok(true) => {
+            let kind = match runtime.store().get_adapter(id) {
+                Ok(Some(a)) => a.kind.clone(),
+                _ => "unknown".to_string(),
+            };
+            let event = if enabled {
+                crate::event::Event::AdapterEnabled {
+                    id: id.to_string(),
+                    kind,
+                }
+            } else {
+                crate::event::Event::AdapterDisabled { id: id.to_string() }
+            };
+            let _ = runtime.emit_event(crate::event::AgentEvent::new("", "", id, event));
+            match runtime.store().get_adapter(id) {
+                Ok(Some(record)) => Json(AdapterView::from(&record)).into_response(),
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => server_error(error),
+            }
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => server_error(error),
     }

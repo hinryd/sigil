@@ -1,3 +1,5 @@
+#![allow(clippy::collapsible_if, clippy::type_complexity)]
+
 pub mod discord;
 pub mod telegram;
 
@@ -17,7 +19,9 @@ pub trait Adapter: Send + Sync {
 
 pub fn build(id: String, kind: &str, config: Value) -> Result<Arc<dyn Adapter>> {
     match kind {
-        "telegram" => Ok(Arc::new(telegram::TelegramAdapter::from_config(id, config)?)),
+        "telegram" => Ok(Arc::new(telegram::TelegramAdapter::from_config(
+            id, config,
+        )?)),
         "discord" => Ok(Arc::new(discord::DiscordAdapter::from_config(id, config)?)),
         other => Err(anyhow!("unknown adapter kind: {other}")),
     }
@@ -51,4 +55,17 @@ pub async fn spawn_enabled(client: &Client) -> Result<Vec<RunningAdapter>> {
         running.push(RunningAdapter { id, kind, handle });
     }
     Ok(running)
+}
+
+pub async fn start_adapter(client: &Client, id: &str, kind: &str) -> Result<RunningAdapter> {
+    let config = client.adapter_config(id, true).await?;
+    let adapter = build(id.to_string(), kind, config)?;
+    let client_clone = client.clone();
+    let adapter_clone = adapter.clone();
+    let handle = tokio::spawn(async move { adapter_clone.run(client_clone).await });
+    Ok(RunningAdapter {
+        id: adapter.id().to_string(),
+        kind: adapter.kind().to_string(),
+        handle,
+    })
 }

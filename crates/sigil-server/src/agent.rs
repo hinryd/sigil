@@ -177,6 +177,7 @@ impl Agent {
         &self.record
     }
 
+    #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
     pub async fn run(
         &self,
         run_id: String,
