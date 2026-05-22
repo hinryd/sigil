@@ -26,3 +26,10 @@ reqwest = { workspace = true, features = ["json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { workspace = true }
 sigil-client = { path = "../sigil-client" }
+
+[dev-dependencies]
+sigil-server = { path = "../sigil-server" }
+tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }
+wiremock = "0.6"
+tempfile = "3"
+serial_test = "3"

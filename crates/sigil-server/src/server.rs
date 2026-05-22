@@ -5,8 +5,9 @@ use crate::provider::{ProviderRecord, ProviderView};
 use crate::runtime::{InvokeRequest, Runtime};
 use crate::session::{ChatTurn, SessionRecord, session_events, turns_for};
 use crate::store::{AuthTokenSummary, StoredEvent};
-use crate::topic::{Topic, topics_for_event};
+use crate::topic::{Topic, is_valid_event_topic, topics_for_event};
 use anyhow::Result;
+use axum::extract::Request;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,7 +15,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use axum::extract::Request;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,17 +38,23 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
         .route("/agents", get(list_agents).post(create_agent))
         .route(
             "/agents/{id}",
-            get(get_agent).patch(update_agent).delete(delete_agent_route),
+            get(get_agent)
+                .patch(update_agent)
+                .delete(delete_agent_route),
         )
         .route("/providers", get(list_providers).post(create_provider))
         .route(
             "/providers/{id}",
-            get(get_provider).patch(update_provider).delete(delete_provider_route),
+            get(get_provider)
+                .patch(update_provider)
+                .delete(delete_provider_route),
         )
         .route("/adapters", get(list_adapters).post(create_adapter))
         .route(
             "/adapters/{id}",
-            get(get_adapter).patch(update_adapter).delete(delete_adapter_route),
+            get(get_adapter)
+                .patch(update_adapter)
+                .delete(delete_adapter_route),
         )
         .route("/adapters/{id}/config", get(get_adapter_config))
         .route("/adapters/{id}/enable", post(enable_adapter))
@@ -62,6 +68,7 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
 }
 
 pub async fn serve(runtime: Arc<Runtime>, addr: SocketAddr) -> Result<()> {
+    runtime.recover_interrupted()?;
     let app = router(runtime);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
@@ -146,6 +153,10 @@ enum ClientCommand {
     },
     Approve {
         approval_id: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        entry: Option<String>,
     },
     Reject {
         approval_id: String,
@@ -281,7 +292,12 @@ where
 {
     let command: ClientCommand = serde_json::from_str(&text)?;
     match command {
-        ClientCommand::Subscribe { id, topic, after, level } => {
+        ClientCommand::Subscribe {
+            id,
+            topic,
+            after,
+            level,
+        } => {
             tracing::debug!(%topic, ?after, ?level, "ws subscribe");
             if topic == "logs" {
                 state.log_sub = Some(LogSub {
@@ -298,19 +314,27 @@ where
             if after >= 0 {
                 let replay = runtime.store().events_after(after, 10_000)?;
                 for event in replay {
-                    if !topics_for_event(&event).iter().any(|t| t.as_str() == topic) { continue; }
-                    if event.id > max_drained { max_drained = event.id; }
+                    if !topics_for_event(&event).iter().any(|t| t.as_str() == topic) {
+                        continue;
+                    }
+                    if event.id > max_drained {
+                        max_drained = event.id;
+                    }
                     let payload = serde_json::json!({
                         "type": "event",
                         "topic": topic,
                         "data": ws_event(&event),
                     });
-                    if send_text(sender, &payload).await.is_err() { return Ok(()); }
+                    if send_text(sender, &payload).await.is_err() {
+                        return Ok(());
+                    }
                 }
             }
             state.event_subs.insert(
                 Topic(topic.clone()),
-                EventSub { min_emit_id: max_drained },
+                EventSub {
+                    min_emit_id: max_drained,
+                },
             );
             ack(sender, "subscribed", id, &topic, Some(max_drained)).await?;
         }
@@ -322,7 +346,12 @@ where
             }
             ack(sender, "unsubscribed", id, &topic, None).await?;
         }
-        ClientCommand::Invoke { agent_id, session_id, message, metadata } => {
+        ClientCommand::Invoke {
+            agent_id,
+            session_id,
+            message,
+            metadata,
+        } => {
             tracing::info!(%agent_id, ?session_id, "ws invoke received");
             runtime
                 .clone()
@@ -335,9 +364,106 @@ where
                 })
                 .await?;
         }
-        ClientCommand::Cancel { .. }
-        | ClientCommand::Approve { .. }
-        | ClientCommand::Reject { .. } => {}
+        ClientCommand::Cancel { run_id } => {
+            if !runtime.cancel_run(&run_id) {
+                let payload = serde_json::json!({
+                    "type": "error",
+                    "error": "unknown run_id",
+                });
+                let _ = send_text(sender, &payload).await;
+            }
+        }
+        ClientCommand::Approve {
+            approval_id,
+            scope,
+            entry,
+        } => {
+            if let Some(record) = runtime.approvals().resolve(&approval_id) {
+                let session_id = record.session_id;
+                let tool_name = record.tool;
+                let _ = record.tx.send(true);
+
+                if let Some(sc) = scope {
+                    if sc == "session" {
+                        let mut policy_payload =
+                            serde_json::json!({ "tools": [tool_name.clone()] });
+                        if let Ok(Some(existing_sp)) =
+                            runtime.store().get_session_policy(&session_id)
+                        {
+                            if existing_sp.mode == "session_approved" {
+                                let mut tools = existing_sp
+                                    .payload
+                                    .get("tools")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if !tools.iter().any(|t| t.as_str() == Some(&tool_name)) {
+                                    tools.push(serde_json::Value::String(tool_name));
+                                }
+                                policy_payload = serde_json::json!({ "tools": tools });
+                            }
+                        }
+
+                        let _ =
+                            runtime
+                                .store()
+                                .upsert_session_policy(&crate::store::SessionPolicy {
+                                    session_id,
+                                    mode: "session_approved".to_string(),
+                                    payload: policy_payload,
+                                    updated_at: "".to_string(),
+                                });
+                    } else if sc == "whitelist" {
+                        if let Some(ent) = entry {
+                            let mut commands_payload =
+                                serde_json::json!({ "commands": [ent.clone()] });
+                            if let Ok(Some(existing_sp)) =
+                                runtime.store().get_session_policy(&session_id)
+                            {
+                                if existing_sp.mode == "whitelist_bash" {
+                                    let mut commands = existing_sp
+                                        .payload
+                                        .get("commands")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if !commands.iter().any(|c| c.as_str() == Some(&ent)) {
+                                        commands.push(serde_json::Value::String(ent));
+                                    }
+                                    commands_payload = serde_json::json!({ "commands": commands });
+                                }
+                            }
+
+                            let _ = runtime.store().upsert_session_policy(
+                                &crate::store::SessionPolicy {
+                                    session_id,
+                                    mode: "whitelist_bash".to_string(),
+                                    payload: commands_payload,
+                                    updated_at: "".to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            } else {
+                let payload = serde_json::json!({
+                    "type": "error",
+                    "error": "unknown approval_id",
+                });
+                let _ = send_text(sender, &payload).await;
+            }
+        }
+        ClientCommand::Reject { approval_id } => {
+            if let Some(record) = runtime.approvals().resolve(&approval_id) {
+                let _ = record.tx.send(false);
+            } else {
+                let payload = serde_json::json!({
+                    "type": "error",
+                    "error": "unknown approval_id",
+                });
+                let _ = send_text(sender, &payload).await;
+            }
+        }
     }
     Ok(())
 }
@@ -366,21 +492,6 @@ where
     Ok(())
 }
 
-fn is_valid_event_topic(topic: &str) -> bool {
-    if topic == "events" { return true; }
-    topic.starts_with("events.session.")
-        || topic.starts_with("events.agent.")
-        || topic.starts_with("events.kind.")
-}
-
-#[derive(Deserialize)]
-struct EventsQuery {
-    after: Option<i64>,
-    limit: Option<usize>,
-}
-
-
-
 fn ws_event(event: &StoredEvent) -> Value {
     serde_json::json!({
         "id": event.id,
@@ -392,6 +503,12 @@ fn ws_event(event: &StoredEvent) -> Value {
         "payload": event.payload,
         "created_at": event.created_at,
     })
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+    limit: Option<usize>,
 }
 
 async fn list_events(
@@ -531,6 +648,7 @@ async fn create_agent(
     if let Err(error) = runtime.store().upsert_agent(&record) {
         return server_error(error);
     }
+    runtime.invalidate_policy(&record.id);
     Json(record).into_response()
 }
 
@@ -573,6 +691,7 @@ async fn update_agent(
     if let Err(error) = runtime.store().upsert_agent(&record) {
         return server_error(error);
     }
+    runtime.invalidate_policy(&id);
     Json(record).into_response()
 }
 
@@ -581,7 +700,10 @@ async fn delete_agent_route(
     Path(id): Path<String>,
 ) -> Response {
     match runtime.store().delete_agent(&id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            runtime.invalidate_policy(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => server_error(error),
     }
@@ -862,17 +984,11 @@ async fn delete_adapter_route(
     }
 }
 
-async fn enable_adapter(
-    State(runtime): State<Arc<Runtime>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn enable_adapter(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> Response {
     set_adapter_enabled(&runtime, &id, true).await
 }
 
-async fn disable_adapter(
-    State(runtime): State<Arc<Runtime>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn disable_adapter(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> Response {
     set_adapter_enabled(&runtime, &id, false).await
 }
 
@@ -915,7 +1031,8 @@ impl Default for DefaultBootstrap {
             tools: vec![
                 "read_file".to_string(),
                 "write_file".to_string(),
-                "list_files".to_string(),
+                "edit_file".to_string(),
+                "shell".to_string(),
             ],
         }
     }

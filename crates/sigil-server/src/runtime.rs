@@ -1,16 +1,19 @@
 use crate::agent::{Agent, AgentRecord, Provider, new_id};
 use crate::event::{AgentEvent, Event, EventSink};
 use crate::log::LogBus;
+use crate::policy::Policy;
 use crate::provider::ProviderRegistry;
 use crate::session::{SessionRecord, history_for};
 use crate::store::{Store, StoredEvent};
-use crate::tool::ToolRegistry;
+use crate::tool::{RunContext, ToolRegistry};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Default)]
 pub struct InvokeRequest {
@@ -28,12 +31,55 @@ pub struct InvokeStarted {
     pub agent_id: String,
 }
 
+pub struct ApprovalRecord {
+    pub tx: tokio::sync::oneshot::Sender<bool>,
+    pub session_id: String,
+    pub tool: String,
+}
+
+pub struct ApprovalRegistry {
+    pub pending: Mutex<HashMap<String, ApprovalRecord>>,
+}
+
+impl ApprovalRegistry {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn register(
+        &self,
+        approval_id: String,
+        session_id: String,
+        tool: String,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            approval_id,
+            ApprovalRecord {
+                tx,
+                session_id,
+                tool,
+            },
+        );
+        rx
+    }
+
+    pub fn resolve(&self, approval_id: &str) -> Option<ApprovalRecord> {
+        self.pending.lock().unwrap().remove(approval_id)
+    }
+}
+
 pub struct Runtime {
     store: Arc<Store>,
     providers: Arc<ProviderRegistry>,
     tools: Arc<ToolRegistry>,
     bus: broadcast::Sender<StoredEvent>,
     logs: Arc<LogBus>,
+    cancellations: Mutex<HashMap<String, CancellationToken>>,
+    policies: Mutex<HashMap<String, Arc<Policy>>>,
+    approvals: Arc<ApprovalRegistry>,
 }
 
 impl Runtime {
@@ -50,7 +96,93 @@ impl Runtime {
             tools,
             bus,
             logs,
+            cancellations: Mutex::new(HashMap::new()),
+            policies: Mutex::new(HashMap::new()),
+            approvals: Arc::new(ApprovalRegistry::new()),
         }
+    }
+
+    pub fn approvals(&self) -> &Arc<ApprovalRegistry> {
+        &self.approvals
+    }
+
+    pub fn get_policy(&self, agent_id: &str) -> Result<Arc<Policy>> {
+        let mut cache = self.policies.lock().unwrap();
+        if let Some(policy) = cache.get(agent_id) {
+            return Ok(policy.clone());
+        }
+        let record = self
+            .store
+            .get_agent(agent_id)?
+            .ok_or_else(|| anyhow!("unknown agent for policy: {agent_id}"))?;
+        let policy = Arc::new(Policy::from_agent(&record));
+        cache.insert(agent_id.to_string(), policy.clone());
+        Ok(policy)
+    }
+
+    pub fn invalidate_policy(&self, agent_id: &str) {
+        self.policies.lock().unwrap().remove(agent_id);
+    }
+
+    pub fn register_cancellation(&self, run_id: String, token: CancellationToken) {
+        self.cancellations.lock().unwrap().insert(run_id, token);
+    }
+
+    pub fn remove_cancellation(&self, run_id: &str) {
+        self.cancellations.lock().unwrap().remove(run_id);
+    }
+
+    pub fn cancel_run(&self, run_id: &str) -> bool {
+        if let Some(token) = self.cancellations.lock().unwrap().remove(run_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn recover_interrupted(&self) -> Result<()> {
+        let events = self.store.events_after(0, 100_000)?;
+        let mut runs = HashMap::<String, Vec<StoredEvent>>::new();
+        for event in events {
+            runs.entry(event.run_id.clone()).or_default().push(event);
+        }
+
+        for (run_id, run_events) in runs {
+            let has_started = run_events.iter().any(|e| e.kind == "run_started");
+            let has_finished = run_events
+                .iter()
+                .any(|e| e.kind == "run_finished" || e.kind == "run_failed");
+
+            if has_started && !has_finished {
+                let first_ev = &run_events[0];
+                let agent_id = first_ev.agent_id.clone();
+                let session_id = first_ev.session_id.clone();
+                let parent_run_id = first_ev.parent_run_id.clone();
+
+                let interrupted_event = AgentEvent {
+                    run_id: run_id.clone(),
+                    session_id: session_id.clone(),
+                    agent_id: agent_id.clone(),
+                    parent_run_id,
+                    event: Event::RunFailed {
+                        error: "interrupted by restart".to_string(),
+                    },
+                };
+                self.store.append_event(interrupted_event)?;
+
+                for ev in &run_events {
+                    if ev.kind == "assistant_message" {
+                        let mut payload = ev.payload.clone();
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("interrupted".to_string(), Value::Bool(true));
+                            self.store.update_event_payload(ev.id, &payload)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -145,11 +277,8 @@ impl Runtime {
 
     pub async fn invoke(self: Arc<Self>, request: InvokeRequest) -> Result<InvokeStarted> {
         let agent = self.load_agent(&request.agent_id)?;
-        let session = self.ensure_session(
-            request.session_id,
-            &request.agent_id,
-            request.metadata,
-        )?;
+        let session =
+            self.ensure_session(request.session_id, &request.agent_id, request.metadata)?;
         let history = history_for(&self.store, &session.id, 200)?;
         let run_id = new_id("run");
         tracing::info!(
@@ -179,8 +308,21 @@ impl Runtime {
         .await?;
         let message = request.message;
         let run_id_async = run_id.clone();
+        let policy = self.get_policy(&request.agent_id)?;
+        let token = CancellationToken::new();
+        self.register_cancellation(run_id.clone(), token.clone());
+
+        let ctx = RunContext {
+            policy,
+            cancellation: token.clone(),
+            approvals: self.approvals.clone(),
+            store: self.store.clone(),
+            session_id: session_id.clone(),
+        };
+
+        let self_clone = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = agent
+            let res = agent
                 .run(
                     run_id_async.clone(),
                     session_id.clone(),
@@ -188,9 +330,11 @@ impl Runtime {
                     message,
                     history,
                     sink.clone(),
+                    ctx,
                 )
-                .await
-            {
+                .await;
+            self_clone.remove_cancellation(&run_id_async);
+            if let Err(error) = res {
                 let mut event = AgentEvent::new(
                     &run_id_async,
                     &session_id,
@@ -214,9 +358,14 @@ pub struct RuntimeSink {
 
 #[async_trait]
 impl EventSink for RuntimeSink {
-    async fn emit(&self, event: AgentEvent) -> Result<()> {
+    async fn emit(&self, event: AgentEvent) -> Result<i64> {
         let stored = self.store.append_event(event)?;
+        let id = stored.id;
         let _ = self.bus.send(stored);
-        Ok(())
+        Ok(id)
+    }
+
+    async fn update_payload(&self, event_id: i64, payload: Value) -> Result<()> {
+        self.store.update_event_payload(event_id, &payload)
     }
 }

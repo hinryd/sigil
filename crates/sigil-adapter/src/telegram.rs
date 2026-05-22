@@ -88,8 +88,7 @@ impl Adapter for TelegramAdapter {
 
         let mut event_stream = client.open_stream().await?;
         event_stream.subscribe("events", None).await?;
-        let pending: Arc<StdMutex<HashMap<String, i64>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
+        let pending: Arc<StdMutex<HashMap<String, i64>>> = Arc::new(StdMutex::new(HashMap::new()));
 
         let pending_reader = pending.clone();
         let bot_reader = bot.clone();
@@ -241,16 +240,22 @@ impl Bindings {
 struct TelegramBot {
     token: String,
     http: reqwest::Client,
+    base_url: String,
 }
 
 impl TelegramBot {
     fn new(token: String) -> Self {
+        let base_url = std::env::var("TELEGRAM_API_URL")
+            .unwrap_or_else(|_| "https://api.telegram.org".to_string())
+            .trim_end_matches('/')
+            .to_string();
         Self {
             token,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
                 .expect("reqwest client"),
+            base_url,
         }
     }
 
@@ -261,10 +266,7 @@ impl TelegramBot {
         }
         let resp = self
             .http
-            .post(format!(
-                "https://api.telegram.org/bot{}/setWebhook",
-                self.token
-            ))
+            .post(format!("{}/bot{}/setWebhook", self.base_url, self.token))
             .json(&body)
             .send()
             .await?
@@ -279,10 +281,7 @@ impl TelegramBot {
     async fn delete_webhook(&self) -> Result<()> {
         let _ = self
             .http
-            .post(format!(
-                "https://api.telegram.org/bot{}/deleteWebhook",
-                self.token
-            ))
+            .post(format!("{}/bot{}/deleteWebhook", self.base_url, self.token))
             .send()
             .await;
         Ok(())
@@ -291,10 +290,7 @@ impl TelegramBot {
     async fn send_message(&self, chat_id: i64, text: &str) -> Result<()> {
         let body = json!({ "chat_id": chat_id, "text": text });
         self.http
-            .post(format!(
-                "https://api.telegram.org/bot{}/sendMessage",
-                self.token
-            ))
+            .post(format!("{}/bot{}/sendMessage", self.base_url, self.token))
             .json(&body)
             .send()
             .await?

@@ -2,8 +2,7 @@ use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use sigil_client::{
-    Client, CreateAdapter, CreateAgent, CreateProvider, CreateSession, UpdateAgent,
-    UpdateProvider,
+    Client, CreateAdapter, CreateAgent, CreateProvider, CreateSession, UpdateAgent, UpdateProvider,
 };
 use std::path::PathBuf;
 
@@ -11,7 +10,12 @@ use std::path::PathBuf;
 #[command(name = "sigil", version, about = "Sigil agent runtime + thin client")]
 struct Cli {
     /// Server URL (used by all non-serve commands).
-    #[arg(long, default_value = "http://127.0.0.1:7878", env = "SIGIL_URL", global = true)]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:7878",
+        env = "SIGIL_URL",
+        global = true
+    )]
     url: String,
 
     /// Bearer token for the server.
@@ -77,6 +81,16 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Approve a pending tool call request.
+    Approve {
+        approval_id: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        entry: Option<String>,
+    },
+    /// Reject a pending tool call request.
+    Reject { approval_id: String },
 }
 
 #[derive(Parser, Debug)]
@@ -109,7 +123,9 @@ enum TokenAction {
 #[derive(Subcommand, Debug)]
 enum AgentAction {
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
     Create {
         #[arg(long)]
         id: Option<String>,
@@ -137,13 +153,17 @@ enum AgentAction {
         #[arg(long, value_delimiter = ',')]
         tools: Option<Vec<String>>,
     },
-    Delete { id: String },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum ProviderAction {
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
     Create {
         #[arg(long)]
         id: Option<String>,
@@ -173,7 +193,9 @@ enum ProviderAction {
         #[arg(long)]
         clear_api_key: bool,
     },
-    Delete { id: String },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -190,9 +212,15 @@ enum AdapterAction {
         #[command(subcommand)]
         kind: AdapterKind,
     },
-    Enable { id: String },
-    Disable { id: String },
-    Delete { id: String },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -238,9 +266,15 @@ enum SessionAction {
         #[arg(long)]
         title: Option<String>,
     },
-    Turns { id: String },
-    Events { id: String },
-    Delete { id: String },
+    Turns {
+        id: String,
+    },
+    Events {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[tokio::main]
@@ -252,7 +286,10 @@ async fn main() -> Result<()> {
     }
 
     init_tracing();
-    let token = cli.token.clone().or_else(|| read_token_file(cli.token_file.as_deref()));
+    let token = cli
+        .token
+        .clone()
+        .or_else(|| read_token_file(cli.token_file.as_deref()));
     let client = Client::new(cli.url.clone(), token);
 
     match cli.command {
@@ -273,6 +310,12 @@ async fn main() -> Result<()> {
         Command::Logs { level } => logs_cmd(&client, &level).await,
         Command::Session { action } => session_cmd(&client, action).await,
         Command::Events { after, limit } => print_json(&client.events(after, limit).await?),
+        Command::Approve {
+            approval_id,
+            scope,
+            entry,
+        } => approve_cmd(&client, approval_id, scope, entry).await,
+        Command::Reject { approval_id } => reject_cmd(&client, approval_id).await,
     }
 }
 
@@ -300,13 +343,7 @@ async fn serve(args: &ServeArgs) -> Result<()> {
     let providers = Arc::new(ProviderRegistry::new());
     let tools = Arc::new(ToolRegistry::with_defaults());
     let (bus, _) = broadcast::channel(1024);
-    let runtime = Arc::new(Runtime::new(
-        store.clone(),
-        providers,
-        tools,
-        bus,
-        log_bus,
-    ));
+    let runtime = Arc::new(Runtime::new(store.clone(), providers, tools, bus, log_bus));
 
     bootstrap_defaults(&runtime, &DefaultBootstrap::default())?;
 
@@ -314,7 +351,10 @@ async fn serve(args: &ServeArgs) -> Result<()> {
         let token = store.mint_auth_token(Some("bootstrap".to_string()))?;
         write_token_file(&args.token_file, &token.token)?;
         println!("==============================================");
-        println!("first-run token (also written to {}):", args.token_file.display());
+        println!(
+            "first-run token (also written to {}):",
+            args.token_file.display()
+        );
         println!("  {}", token.token);
         println!("==============================================");
     }
@@ -332,12 +372,7 @@ async fn serve(args: &ServeArgs) -> Result<()> {
     }
 }
 
-async fn invoke(
-    client: &Client,
-    agent: &str,
-    session: Option<&str>,
-    message: &str,
-) -> Result<()> {
+async fn invoke(client: &Client, agent: &str, session: Option<&str>, message: &str) -> Result<()> {
     use sigil_client::StreamMessage;
 
     let mut stream = client.open_stream().await?;
@@ -351,6 +386,7 @@ async fn invoke(
         .await?;
 
     let mut our_run_id: Option<String> = None;
+    let mut in_delta = false;
     while let Some(message) = stream.next().await {
         let message = message?;
         match message {
@@ -366,10 +402,26 @@ async fn invoke(
                         continue;
                     }
                 }
+
+                if in_delta && event.kind != "assistant_delta" {
+                    println!();
+                    in_delta = false;
+                }
+
                 match event.kind.as_str() {
-                    "user_message" | "assistant_message" => {
+                    "user_message" => {
                         let content = event.payload["content"].as_str().unwrap_or("");
-                        println!("[{}] {}", event.kind, content);
+                        println!("[user_message] {}", content);
+                    }
+                    "assistant_delta" => {
+                        let content = event.payload["content"].as_str().unwrap_or("");
+                        print!("{}", content);
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                        in_delta = true;
+                    }
+                    "assistant_message" => {
+                        // Skip printing as it is handled by assistant_delta
                     }
                     "tool_call_started" => {
                         let name = event.payload["name"].as_str().unwrap_or("");
@@ -408,7 +460,10 @@ async fn logs_cmd(client: &Client, level: &str) -> Result<()> {
                 let fields = if data.fields.is_empty() {
                     String::new()
                 } else {
-                    format!(" {}", serde_json::to_string(&data.fields).unwrap_or_default())
+                    format!(
+                        " {}",
+                        serde_json::to_string(&data.fields).unwrap_or_default()
+                    )
                 };
                 println!(
                     "{} {} {} {}{}",
@@ -570,8 +625,15 @@ async fn adapter_cmd(client: &Client, action: AdapterAction) -> Result<()> {
         AdapterAction::Setup { kind } => {
             let (id, adapter_kind, enabled, config) = match kind {
                 AdapterKind::Telegram {
-                    id, bot_token, public_url, path, bind,
-                    webhook_secret, user_id, agent, enabled,
+                    id,
+                    bot_token,
+                    public_url,
+                    path,
+                    bind,
+                    webhook_secret,
+                    user_id,
+                    agent,
+                    enabled,
                 } => (
                     id,
                     "telegram".to_string(),
@@ -586,19 +648,26 @@ async fn adapter_cmd(client: &Client, action: AdapterAction) -> Result<()> {
                         "agent": agent,
                     }),
                 ),
-                AdapterKind::Discord { id, bot_token, agent, enabled } => (
+                AdapterKind::Discord {
+                    id,
+                    bot_token,
+                    agent,
+                    enabled,
+                } => (
                     id,
                     "discord".to_string(),
                     enabled,
                     json!({ "bot_token": bot_token, "agent": agent }),
                 ),
             };
-            let view = client.create_adapter(&CreateAdapter {
-                id: Some(id),
-                kind: adapter_kind,
-                enabled,
-                config,
-            }).await?;
+            let view = client
+                .create_adapter(&CreateAdapter {
+                    id: Some(id),
+                    kind: adapter_kind,
+                    enabled,
+                    config,
+                })
+                .await?;
             print_json(&view)
         }
         AdapterAction::Enable { id } => print_json(&client.enable_adapter(&id).await?),
@@ -665,10 +734,16 @@ fn default_token_path() -> PathBuf {
 }
 
 fn read_token_file(explicit: Option<&std::path::Path>) -> Option<String> {
-    let path = explicit.map(PathBuf::from).unwrap_or_else(default_token_path);
+    let path = explicit
+        .map(PathBuf::from)
+        .unwrap_or_else(default_token_path);
     let value = std::fs::read_to_string(&path).ok()?;
     let trimmed = value.trim().to_string();
-    if trimmed.is_empty() { None } else { Some(trimmed) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 fn write_token_file(path: &std::path::Path, token: &str) -> Result<()> {
@@ -685,5 +760,32 @@ fn write_token_file(path: &std::path::Path, token: &str) -> Result<()> {
         perms.set_mode(0o600);
         std::fs::set_permissions(path, perms)?;
     }
+    Ok(())
+}
+
+async fn approve_cmd(
+    client: &Client,
+    approval_id: String,
+    scope: Option<String>,
+    entry: Option<String>,
+) -> Result<()> {
+    let mut stream = client.open_stream().await?;
+    stream
+        .send(&sigil_client::Command::Approve {
+            approval_id,
+            scope,
+            entry,
+        })
+        .await?;
+    println!("sent approval");
+    Ok(())
+}
+
+async fn reject_cmd(client: &Client, approval_id: String) -> Result<()> {
+    let mut stream = client.open_stream().await?;
+    stream
+        .send(&sigil_client::Command::Reject { approval_id })
+        .await?;
+    println!("sent rejection");
     Ok(())
 }

@@ -114,7 +114,8 @@ impl Client {
 
     pub async fn adapter_config(&self, id: &str, reveal: bool) -> Result<Value> {
         let suffix = if reveal { "?reveal=true" } else { "" };
-        self.get_json(&format!("/adapters/{id}/config{suffix}")).await
+        self.get_json(&format!("/adapters/{id}/config{suffix}"))
+            .await
     }
 
     pub async fn create_adapter(&self, body: &CreateAdapter) -> Result<AdapterView> {
@@ -130,11 +131,13 @@ impl Client {
     }
 
     pub async fn enable_adapter(&self, id: &str) -> Result<AdapterView> {
-        self.post_json(&format!("/adapters/{id}/enable"), &json!({})).await
+        self.post_json(&format!("/adapters/{id}/enable"), &json!({}))
+            .await
     }
 
     pub async fn disable_adapter(&self, id: &str) -> Result<AdapterView> {
-        self.post_json(&format!("/adapters/{id}/disable"), &json!({})).await
+        self.post_json(&format!("/adapters/{id}/disable"), &json!({}))
+            .await
     }
 
     pub async fn list_tokens(&self) -> Result<Vec<AuthTokenSummary>> {
@@ -175,7 +178,10 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<T> {
-        let mut req = self.http.post(format!("{}{}", self.base_url, path)).json(body);
+        let mut req = self
+            .http
+            .post(format!("{}{}", self.base_url, path))
+            .json(body);
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -188,7 +194,10 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<T> {
-        let mut req = self.http.patch(format!("{}{}", self.base_url, path)).json(body);
+        let mut req = self
+            .http
+            .patch(format!("{}{}", self.base_url, path))
+            .json(body);
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -308,6 +317,19 @@ pub enum Command {
         #[serde(default)]
         metadata: Value,
     },
+    Cancel {
+        run_id: String,
+    },
+    Approve {
+        approval_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entry: Option<String>,
+    },
+    Reject {
+        approval_id: String,
+    },
 }
 
 pub struct EventStream {
@@ -322,11 +344,7 @@ impl EventStream {
         Ok(())
     }
 
-    pub async fn subscribe(
-        &mut self,
-        topic: impl Into<String>,
-        after: Option<i64>,
-    ) -> Result<()> {
+    pub async fn subscribe(&mut self, topic: impl Into<String>, after: Option<i64>) -> Result<()> {
         self.send(&Command::Subscribe {
             id: None,
             topic: topic.into(),
@@ -375,9 +393,7 @@ impl EventStream {
             let message = self.source.next().await?;
             match message {
                 Ok(WsMessage::Text(text)) => {
-                    return Some(
-                        serde_json::from_str::<StreamMessage>(&text).map_err(Into::into),
-                    );
+                    return Some(serde_json::from_str::<StreamMessage>(&text).map_err(Into::into));
                 }
                 Ok(WsMessage::Close(_)) => return None,
                 Ok(_) => continue,

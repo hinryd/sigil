@@ -16,11 +16,16 @@ pub use agent::{Agent, AgentRecord, Message, Provider, ProviderCall, Role, ToolR
 pub use event::{AgentEvent, Event, EventSink};
 pub use log::{LogBus, LogEvent, LogLayer};
 pub use provider::{
-    EchoProvider, OpenAiProvider, ProviderRecord, ProviderRegistry, ProviderView, mask,
+    EchoProvider, OpenAiProvider, ProviderChunk, ProviderRecord, ProviderRegistry, ProviderView,
+    ToolCallDelta, Usage, mask,
 };
-pub use runtime::{InvokeRequest, InvokeStarted, Runtime, RuntimeSink};
+pub use runtime::{
+    ApprovalRecord, ApprovalRegistry, InvokeRequest, InvokeStarted, Runtime, RuntimeSink,
+};
 pub use server::{DefaultBootstrap, bootstrap_defaults, router, serve};
 pub use session::{ChatTurn, SessionRecord};
 pub use store::{AuthToken, AuthTokenSummary, Store, StoredEvent, preview_token};
-pub use tool::{ListFilesTool, ReadFileTool, Tool, ToolRegistry, WriteFileTool};
+pub use tool::{
+    EditFileTool, ReadFileTool, RunContext, ShellTool, Tool, ToolRegistry, WriteFileTool,
+};
 pub use topic::{Topic, topics_for_event};

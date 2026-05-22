@@ -16,19 +16,57 @@ pub struct AgentEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     RunStarted,
-    RunFinished { content: String },
-    RunFailed { error: String },
-    UserMessage { content: String },
-    AssistantMessage { content: String },
-    AssistantDelta { content: String },
-    ToolCallStarted { call_id: String, name: String, args: Value },
-    ToolCallFinished { call_id: String, name: String, output: String },
-    ToolCallFailed { call_id: String, name: String, error: String },
-    ApprovalRequested { approval_id: String, reason: String },
-    ApprovalResolved { approval_id: String, approved: bool },
-    AgentInvoked { agent_id: String },
-    AgentDelegated { from_agent: String, to_agent: String, message: String },
-    ServerError { error: String },
+    RunFinished {
+        content: String,
+    },
+    RunFailed {
+        error: String,
+    },
+    UserMessage {
+        content: String,
+    },
+    AssistantMessage {
+        content: String,
+    },
+    AssistantDelta {
+        content: String,
+    },
+    ToolCallStarted {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    ToolCallFinished {
+        call_id: String,
+        name: String,
+        output: String,
+    },
+    ToolCallFailed {
+        call_id: String,
+        name: String,
+        error: String,
+    },
+    ApprovalRequested {
+        approval_id: String,
+        tool: String,
+        args: Value,
+        risk: String,
+    },
+    ApprovalResolved {
+        approval_id: String,
+        approved: bool,
+    },
+    AgentInvoked {
+        agent_id: String,
+    },
+    AgentDelegated {
+        from_agent: String,
+        to_agent: String,
+        message: String,
+    },
+    ServerError {
+        error: String,
+    },
 }
 
 impl AgentEvent {
@@ -84,23 +122,47 @@ impl Event {
             Self::UserMessage { content } => json!({ "content": content }),
             Self::AssistantMessage { content } => json!({ "content": content }),
             Self::AssistantDelta { content } => json!({ "content": content }),
-            Self::ToolCallStarted { call_id, name, args } => {
+            Self::ToolCallStarted {
+                call_id,
+                name,
+                args,
+            } => {
                 json!({ "call_id": call_id, "name": name, "args": args })
             }
-            Self::ToolCallFinished { call_id, name, output } => {
+            Self::ToolCallFinished {
+                call_id,
+                name,
+                output,
+            } => {
                 json!({ "call_id": call_id, "name": name, "output": output })
             }
-            Self::ToolCallFailed { call_id, name, error } => {
+            Self::ToolCallFailed {
+                call_id,
+                name,
+                error,
+            } => {
                 json!({ "call_id": call_id, "name": name, "error": error })
             }
-            Self::ApprovalRequested { approval_id, reason } => {
-                json!({ "approval_id": approval_id, "reason": reason })
+            Self::ApprovalRequested {
+                approval_id,
+                tool,
+                args,
+                risk,
+            } => {
+                json!({ "approval_id": approval_id, "tool": tool, "args": args, "risk": risk })
             }
-            Self::ApprovalResolved { approval_id, approved } => {
+            Self::ApprovalResolved {
+                approval_id,
+                approved,
+            } => {
                 json!({ "approval_id": approval_id, "approved": approved })
             }
             Self::AgentInvoked { agent_id } => json!({ "agent_id": agent_id }),
-            Self::AgentDelegated { from_agent, to_agent, message } => {
+            Self::AgentDelegated {
+                from_agent,
+                to_agent,
+                message,
+            } => {
                 json!({ "from_agent": from_agent, "to_agent": to_agent, "message": message })
             }
             Self::ServerError { error } => json!({ "error": error }),
@@ -110,5 +172,6 @@ impl Event {
 
 #[async_trait]
 pub trait EventSink: Send + Sync {
-    async fn emit(&self, event: AgentEvent) -> Result<()>;
+    async fn emit(&self, event: AgentEvent) -> Result<i64>;
+    async fn update_payload(&self, event_id: i64, payload: Value) -> Result<()>;
 }

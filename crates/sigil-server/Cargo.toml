@@ -20,5 +20,13 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 reqwest = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "fs", "process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+sigil-client = { path = "../sigil-client" }
+tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }
+wiremock = "0.6"
+tempfile = "3"
+serial_test = "3"

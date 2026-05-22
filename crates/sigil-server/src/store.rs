@@ -13,6 +13,14 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPolicy {
+    pub session_id: String,
+    pub mode: String,
+    pub payload: Value,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvent {
     pub id: i64,
     pub run_id: String,
@@ -89,6 +97,16 @@ impl Store {
             payload: payload_value,
             created_at,
         })
+    }
+
+    pub fn update_event_payload(&self, event_id: i64, payload: &Value) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let payload_str = serde_json::to_string(payload)?;
+        db.execute(
+            "update events set payload = ?1 where id = ?2",
+            params![payload_str, event_id],
+        )?;
+        Ok(())
     }
 
     pub fn events_after(&self, after: i64, limit: usize) -> Result<Vec<StoredEvent>> {
@@ -259,6 +277,45 @@ impl Store {
             params![now, id],
         )?;
         Ok(())
+    }
+
+    pub fn get_session_policy(&self, session_id: &str) -> Result<Option<SessionPolicy>> {
+        let db = self.db.lock().expect("store lock poisoned");
+        db.query_row(
+            "select session_id, mode, payload, updated_at from session_policies where session_id = ?1",
+            params![session_id],
+            |row| {
+                let payload_str: String = row.get(2)?;
+                Ok(SessionPolicy {
+                    session_id: row.get(0)?,
+                    mode: row.get(1)?,
+                    payload: serde_json::from_str(&payload_str).unwrap_or(Value::Null),
+                    updated_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_session_policy(&self, record: &SessionPolicy) -> Result<()> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let payload_str = serde_json::to_string(&record.payload)?;
+        let now = Utc::now().to_rfc3339();
+        db.execute(
+            "insert into session_policies (session_id, mode, payload, updated_at) values (?1, ?2, ?3, ?4) on conflict(session_id) do update set mode=excluded.mode, payload=excluded.payload, updated_at=excluded.updated_at",
+            params![record.session_id, record.mode, payload_str, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_session_policy(&self, session_id: &str) -> Result<bool> {
+        let db = self.db.lock().expect("store lock poisoned");
+        let n = db.execute(
+            "delete from session_policies where session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn upsert_adapter(&self, record: &AdapterRecord) -> Result<()> {
@@ -446,6 +503,13 @@ create table if not exists settings (
     key text primary key,
     value text not null
 );
+
+create table if not exists session_policies (
+    session_id text primary key references sessions(id) on delete cascade,
+    mode text not null default 'prompt',
+    payload text not null default '{}',
+    updated_at text not null
+);
 "#;
 
 fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
@@ -517,6 +581,170 @@ pub fn preview_token(token: &str) -> String {
         return format!("{token}...");
     }
     let prefix: String = token.chars().take(6).collect();
-    let suffix: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let suffix: String = token
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{prefix}...{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+    use serde_json::json;
+
+    #[test]
+    fn test_store_crud() -> Result<()> {
+        let store = Store::open_in_memory()?;
+
+        // 1. Agent Record CRUD
+        let agent = AgentRecord {
+            id: "agent-1".to_string(),
+            name: "Test Agent".to_string(),
+            system_prompt: "You are a test agent".to_string(),
+            provider_id: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            tool_allowlist: vec!["read_file".to_string()],
+            policy: json!({}),
+        };
+        store.upsert_agent(&agent)?;
+        let agents = store.list_agents()?;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "agent-1");
+
+        let fetched_agent = store.get_agent("agent-1")?;
+        assert!(fetched_agent.is_some());
+        assert_eq!(fetched_agent.unwrap().name, "Test Agent");
+
+        // 2. Session Record CRUD
+        let session = SessionRecord {
+            id: "session-1".to_string(),
+            agent_id: "agent-1".to_string(),
+            title: Some("Test Session".to_string()),
+            metadata: json!({}),
+            created_at: "".to_string(),
+            updated_at: "".to_string(),
+        };
+        store.upsert_session(&session)?;
+        let sessions = store.list_sessions()?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "session-1");
+
+        let fetched_session = store.get_session("session-1")?;
+        assert!(fetched_session.is_some());
+        assert_eq!(
+            fetched_session.unwrap().title,
+            Some("Test Session".to_string())
+        );
+
+        // 2b. Session Policy Record CRUD
+        let session_policy = SessionPolicy {
+            session_id: "session-1".to_string(),
+            mode: "prompt".to_string(),
+            payload: json!({}),
+            updated_at: "".to_string(),
+        };
+        store.upsert_session_policy(&session_policy)?;
+        let fetched_policy = store.get_session_policy("session-1")?.unwrap();
+        assert_eq!(fetched_policy.mode, "prompt");
+
+        assert!(store.clear_session_policy("session-1")?);
+        assert!(store.get_session_policy("session-1")?.is_none());
+
+        // 3. Provider Record CRUD
+        let provider = ProviderRecord {
+            id: "openai".to_string(),
+            kind: "openai".to_string(),
+            base_url: Some("https://api.openai.com".to_string()),
+            model: Some("gpt-4o-mini".to_string()),
+            secret_ref: Some("OPENAI_API_KEY".to_string()),
+            api_key: Some("sk-test-key".to_string()),
+        };
+        store.upsert_provider(&provider)?;
+        let providers = store.list_providers()?;
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "openai");
+
+        let fetched_provider = store.get_provider("openai")?;
+        assert_eq!(
+            fetched_provider.unwrap().api_key,
+            Some("sk-test-key".to_string())
+        );
+
+        store.clear_provider_api_key("openai")?;
+        let cleared_provider = store.get_provider("openai")?.unwrap();
+        assert_eq!(cleared_provider.api_key, None);
+
+        // 4. Adapter Record CRUD
+        let adapter = AdapterRecord {
+            id: "telegram".to_string(),
+            kind: "telegram".to_string(),
+            enabled: false,
+            config: json!({"bot_token": "secret"}),
+            created_at: "".to_string(),
+            updated_at: "".to_string(),
+        };
+        store.upsert_adapter(&adapter)?;
+        let adapters = store.list_adapters()?;
+        assert_eq!(adapters.len(), 1);
+        assert_eq!(adapters[0].id, "telegram");
+        assert!(!adapters[0].enabled);
+
+        store.set_adapter_enabled("telegram", true)?;
+        let enabled_adapters = store.list_enabled_adapters()?;
+        assert_eq!(enabled_adapters.len(), 1);
+        assert!(enabled_adapters[0].enabled);
+
+        // 5. Agent Event CRUD
+        let event = AgentEvent {
+            run_id: "run-1".to_string(),
+            session_id: "session-1".to_string(),
+            agent_id: "agent-1".to_string(),
+            parent_run_id: None,
+            event: Event::RunStarted,
+        };
+        let stored_event = store.append_event(event)?;
+        assert_eq!(stored_event.id, 1);
+        assert_eq!(stored_event.kind, "run_started");
+
+        let events_after = store.events_after(0, 10)?;
+        assert_eq!(events_after.len(), 1);
+        assert_eq!(events_after[0].id, 1);
+
+        let session_events = store.events_for_session("session-1")?;
+        assert_eq!(session_events.len(), 1);
+
+        // 6. Auth Token CRUD
+        let token_record = store.mint_auth_token(Some("my-token".to_string()))?;
+        assert!(store.token_exists(&token_record.token)?);
+        assert_eq!(store.count_auth_tokens()?, 1);
+
+        let summaries = store.list_auth_tokens()?;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].label, Some("my-token".to_string()));
+
+        let revoked = store.revoke_auth_token_by_preview(&summaries[0].preview)?;
+        assert!(revoked);
+        assert_eq!(store.count_auth_tokens()?, 0);
+
+        // Deletions
+        assert!(store.delete_agent("agent-1")?);
+        assert_eq!(store.list_agents()?.len(), 0);
+
+        assert!(store.delete_session("session-1")?);
+        assert_eq!(store.list_sessions()?.len(), 0);
+
+        assert!(store.delete_provider("openai")?);
+        assert_eq!(store.list_providers()?.len(), 0);
+
+        assert!(store.delete_adapter("telegram")?);
+        assert_eq!(store.list_adapters()?.len(), 0);
+
+        Ok(())
+    }
 }
