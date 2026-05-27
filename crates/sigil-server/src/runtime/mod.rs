@@ -1,15 +1,20 @@
+pub mod registry;
+
 use crate::agent::{Agent, AgentRecord, Provider, new_id};
 use crate::event::{AgentEvent, Event, EventSink};
 use crate::log::LogBus;
 use crate::policy::Policy;
 use crate::provider::ProviderRegistry;
+use crate::run_registry::RunRegistry;
 use crate::session::{SessionRecord, history_for};
 use crate::store::{Store, StoredEvent};
 use crate::tool::{RunContext, ToolRegistry};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use sigil_core::InvokeStarted;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
@@ -24,11 +29,12 @@ pub struct InvokeRequest {
     pub parent_run_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct InvokeStarted {
-    pub run_id: String,
-    pub session_id: String,
-    pub agent_id: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RunInboxMessageKind {
+    Message,
+    Interrupt,
+    Steering,
+    UserMessage,
 }
 
 pub struct ApprovalRecord {
@@ -83,6 +89,7 @@ pub struct Runtime {
     tools: Arc<ToolRegistry>,
     bus: broadcast::Sender<StoredEvent>,
     logs: Arc<LogBus>,
+    run_registry: Arc<RunRegistry>,
     cancellations: Mutex<HashMap<String, CancellationToken>>,
     policies: Mutex<HashMap<String, Arc<Policy>>>,
     approvals: Arc<ApprovalRegistry>,
@@ -102,6 +109,7 @@ impl Runtime {
             tools,
             bus,
             logs,
+            run_registry: Arc::new(RunRegistry::new()),
             cancellations: Mutex::new(HashMap::new()),
             policies: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalRegistry::new()),
@@ -331,6 +339,7 @@ impl Runtime {
             run_id: run_id.clone(),
             session_id: session.id.clone(),
             agent_id: request.agent_id.clone(),
+            queued: false,
         };
         let sink = self.sink();
         let session_id = session.id.clone();
@@ -387,6 +396,51 @@ impl Runtime {
             }
         });
         Ok(started)
+    }
+
+    pub fn get_run_registry(&self) -> &Arc<RunRegistry> {
+        &self.run_registry
+    }
+    pub fn get_run_state(&self, run_id: &str) -> Option<crate::run_registry::ActiveRunState> {
+        self.run_registry.get(run_id)
+    }
+    pub fn send_run_message(
+        &self,
+        run_id: &str,
+        kind: crate::runtime::RunInboxMessageKind,
+        content: String,
+        _meta: serde_json::Value,
+    ) -> Result<()> {
+        let msg = crate::run_registry::RunInboxMessage {
+            id: crate::agent::new_id("msg"),
+            run_id: run_id.to_string(),
+            kind: format!("{:?}", kind),
+            content,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.run_registry
+            .send_message(msg)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        Ok(())
+    }
+    pub fn drain_run_inbox(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::run_registry::RunInboxMessage>> {
+        Ok(self.run_registry.drain_inbox(run_id))
+    }
+    pub fn list_active_runs(&self) -> Vec<crate::run_registry::ActiveRunState> {
+        self.run_registry.list_active()
+    }
+    pub fn list_pending_approvals(&self) -> Vec<serde_json::Value> {
+        vec![]
+    }
+    pub fn active_run_count(&self) -> usize {
+        self.run_registry.count()
+    }
+    pub fn start_dequeue_task(self: &Arc<Self>) {}
+    pub fn uptime_secs(&self) -> u64 {
+        0
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::agent::{Message, Provider, ProviderCall};
-use crate::provider::{ProviderChunk, openai_format};
+use crate::provider::{ProviderChunk, ProviderFailureError, openai_format};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -11,6 +11,7 @@ pub struct OpenAiProvider {
     base_url: String,
     api_key: Option<String>,
     client: Client,
+    provider_id: String,
 }
 
 impl OpenAiProvider {
@@ -22,6 +23,35 @@ impl OpenAiProvider {
                 .timeout(Duration::from_secs(180))
                 .build()
                 .expect("failed to build reqwest client"),
+            provider_id: "openai".to_string(),
+        }
+    }
+
+    pub fn with_provider_id(mut self, id: impl Into<String>) -> Self {
+        self.provider_id = id.into();
+        self
+    }
+
+    fn classify_response_error(
+        &self,
+        status: u16,
+        body: &str,
+        retry_after: Option<&str>,
+        model: &str,
+    ) -> anyhow::Error {
+        if let Some(kind) = openai_format::classify_error(status, body, retry_after) {
+            let message = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                .unwrap_or_else(|| body.to_string());
+            anyhow::Error::new(ProviderFailureError {
+                provider_id: self.provider_id.clone(),
+                model: model.to_string(),
+                kind,
+                message,
+            })
+        } else {
+            anyhow!("provider error {status}: {body}")
         }
     }
 }
@@ -29,6 +59,7 @@ impl OpenAiProvider {
 #[async_trait]
 impl Provider for OpenAiProvider {
     async fn complete(&self, call: ProviderCall) -> Result<Message> {
+        let model = call.model.clone();
         let body = openai_format::build_chat_request(&call, false);
         let url = format!("{}/chat/completions", self.base_url);
         let mut req = self.client.post(&url).json(&body);
@@ -37,9 +68,19 @@ impl Provider for OpenAiProvider {
         }
         let response = req.send().await?;
         if !response.status().is_success() {
-            let status = response.status();
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
             let text = response.text().await.unwrap_or_default();
-            return Err(anyhow!("provider error {status}: {text}"));
+            return Err(self.classify_response_error(
+                status,
+                &text,
+                retry_after.as_deref(),
+                &model,
+            ));
         }
         let data = response.json().await?;
         openai_format::parse_chat_response(&data)
@@ -49,6 +90,7 @@ impl Provider for OpenAiProvider {
         &self,
         call: ProviderCall,
     ) -> Result<BoxStream<'static, Result<ProviderChunk>>> {
+        let model = call.model.clone();
         let body = openai_format::build_chat_request(&call, true);
         let url = format!("{}/chat/completions", self.base_url);
         let mut req = self.client.post(&url).json(&body);
@@ -57,9 +99,19 @@ impl Provider for OpenAiProvider {
         }
         let response = req.send().await?;
         if !response.status().is_success() {
-            let status = response.status();
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
             let text = response.text().await.unwrap_or_default();
-            return Err(anyhow!("provider error {status}: {text}"));
+            return Err(self.classify_response_error(
+                status,
+                &text,
+                retry_after.as_deref(),
+                &model,
+            ));
         }
 
         let bytes_stream = response.bytes_stream();
@@ -98,7 +150,6 @@ where
                 if let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
                     let mut line_bytes = buffer.split_off(pos + 1);
                     std::mem::swap(&mut buffer, &mut line_bytes);
-                    // Remove the trailing newline character(s)
                     let mut line_str = String::from_utf8_lossy(&line_bytes).into_owned();
                     if line_str.ends_with('\n') {
                         line_str.pop();

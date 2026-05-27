@@ -123,6 +123,69 @@ pub fn parse_usage(value: &Value) -> Option<Usage> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub enum ProviderFailureKind {
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
+    AuthFailed(u16),
+    ModelNotFound,
+    ContextOverflow {
+        requested_tokens: Option<u32>,
+        limit_tokens: Option<u32>,
+    },
+    Unavailable,
+    BillingError,
+}
+
+pub fn classify_error(
+    status: u16,
+    body: &str,
+    retry_after: Option<&str>,
+) -> Option<ProviderFailureKind> {
+    let body_val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let error_code = body_val["error"]["code"].as_str().unwrap_or("");
+    let error_message = body_val["error"]["message"]
+        .as_str()
+        .unwrap_or(body)
+        .to_string();
+
+    match status {
+        401 | 403 => Some(ProviderFailureKind::AuthFailed(status)),
+        402 => Some(ProviderFailureKind::BillingError),
+        404 if body.to_lowercase().contains("model") => Some(ProviderFailureKind::ModelNotFound),
+        429 if error_code == "insufficient_quota" => Some(ProviderFailureKind::BillingError),
+        429 => {
+            let retry_after_secs = retry_after.and_then(|s| s.parse::<u64>().ok());
+            Some(ProviderFailureKind::RateLimited { retry_after_secs })
+        }
+        400 if error_code == "context_length_exceeded" => {
+            let requested_tokens = extract_token_count(&error_message, "requested");
+            let limit_tokens = extract_token_count(&error_message, "limit");
+            Some(ProviderFailureKind::ContextOverflow {
+                requested_tokens,
+                limit_tokens,
+            })
+        }
+        500 | 502 | 503 | 504 => Some(ProviderFailureKind::Unavailable),
+        _ => None,
+    }
+}
+
+fn extract_token_count(message: &str, keyword: &str) -> Option<u32> {
+    // Try to find a number near the keyword in the error message
+    let lower = message.to_lowercase();
+    if let Some(pos) = lower.find(keyword) {
+        let rest = &message[pos..];
+        for word in rest.split(|c: char| !c.is_ascii_digit()) {
+            if let Ok(n) = word.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 fn message_to_json(message: &Message) -> Value {
     let role = match message.role {
         Role::System => "system",
@@ -153,4 +216,100 @@ fn message_to_json(message: &Message) -> Value {
         map.insert("tool_call_id".to_string(), Value::String(id.clone()));
     }
     obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_auth_failed_401() {
+        let body = r#"{"error":{"message":"Invalid API key","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        let result = classify_error(401, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::AuthFailed(401))));
+    }
+
+    #[test]
+    fn test_classify_auth_failed_403() {
+        let body = r#"{"error":{"message":"Forbidden"}}"#;
+        let result = classify_error(403, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::AuthFailed(403))));
+    }
+
+    #[test]
+    fn test_classify_model_not_found() {
+        let body = r#"{"error":{"message":"The model does not exist","code":"model_not_found"}}"#;
+        let result = classify_error(404, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::ModelNotFound)));
+    }
+
+    #[test]
+    fn test_classify_rate_limited() {
+        let body = r#"{"error":{"message":"Too many requests","code":"rate_limit_exceeded"}}"#;
+        let result = classify_error(429, body, Some("30"));
+        assert!(matches!(
+            result,
+            Some(ProviderFailureKind::RateLimited {
+                retry_after_secs: Some(30)
+            })
+        ));
+    }
+
+    #[test]
+    fn test_classify_rate_limited_no_header() {
+        let body = r#"{"error":{"message":"Too many requests"}}"#;
+        let result = classify_error(429, body, None);
+        assert!(matches!(
+            result,
+            Some(ProviderFailureKind::RateLimited {
+                retry_after_secs: None
+            })
+        ));
+    }
+
+    #[test]
+    fn test_classify_billing() {
+        let body = r#"{"error":{"message":"Insufficient quota","code":"insufficient_quota"}}"#;
+        let result = classify_error(429, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::BillingError)));
+    }
+
+    #[test]
+    fn test_classify_billing_402() {
+        let body = r#"{"error":{"message":"Payment required"}}"#;
+        let result = classify_error(402, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::BillingError)));
+    }
+
+    #[test]
+    fn test_classify_context_overflow() {
+        let body = r#"{"error":{"message":"This model has a limit of 128000 tokens. Your request used 150000 tokens","code":"context_length_exceeded"}}"#;
+        let result = classify_error(400, body, None);
+        // Accept any ContextOverflow variant - token extraction is best-effort
+        assert!(matches!(
+            result,
+            Some(ProviderFailureKind::ContextOverflow { .. })
+        ));
+    }
+
+    #[test]
+    fn test_classify_unavailable_500() {
+        let body = r#"{"error":{"message":"Internal server error"}}"#;
+        let result = classify_error(500, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::Unavailable)));
+    }
+
+    #[test]
+    fn test_classify_unavailable_503() {
+        let body = r#"{"error":{"message":"Service unavailable"}}"#;
+        let result = classify_error(503, body, None);
+        assert!(matches!(result, Some(ProviderFailureKind::Unavailable)));
+    }
+
+    #[test]
+    fn test_classify_unknown() {
+        let body = r#"{"error":{"message":"something else"}}"#;
+        let result = classify_error(418, body, None);
+        assert!(result.is_none());
+    }
 }

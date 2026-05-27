@@ -8,80 +8,13 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use serde::{Deserialize, Serialize};
+pub use sigil_core::{ProviderChunk, ProviderRecord, ProviderView, ToolCallDelta, Usage};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
 pub use openai::OpenAiProvider;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Usage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderChunk {
-    pub delta: Option<String>,
-    pub tool_call_delta: Option<ToolCallDelta>,
-    pub finish_reason: Option<String>,
-    pub usage: Option<Usage>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallDelta {
-    pub index: u32,
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub arguments: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ProviderRecord {
-    pub id: String,
-    pub kind: String,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub secret_ref: Option<String>,
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderView {
-    pub id: String,
-    pub kind: String,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub secret_ref: Option<String>,
-    pub has_api_key: bool,
-    pub api_key_preview: Option<String>,
-}
-
-impl From<&ProviderRecord> for ProviderView {
-    fn from(record: &ProviderRecord) -> Self {
-        let has_api_key = record
-            .api_key
-            .as_ref()
-            .map(|k| !k.is_empty())
-            .unwrap_or(false);
-        let api_key_preview = record
-            .api_key
-            .as_ref()
-            .filter(|k| !k.is_empty())
-            .map(|k| mask(k));
-        Self {
-            id: record.id.clone(),
-            kind: record.kind.clone(),
-            base_url: record.base_url.clone(),
-            model: record.model.clone(),
-            secret_ref: record.secret_ref.clone(),
-            has_api_key,
-            api_key_preview,
-        }
-    }
-}
 
 pub struct ProviderRegistry {
     providers: RwLock<HashMap<String, Arc<dyn Provider>>>,
@@ -135,6 +68,26 @@ impl ProviderRegistry {
                     .clone()
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
                 Ok(Arc::new(openai::OpenAiProvider::new(&base_url, api_key)))
+            }
+            "anthropic" | "claude" => {
+                let base_url = record
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| anthropic::DEFAULT_BASE_URL.to_string());
+                Ok(Arc::new(
+                    anthropic::AnthropicProvider::new(&base_url, api_key)
+                        .with_provider_id(record.id.clone()),
+                ))
+            }
+            "gemini" | "google_gemini" => {
+                let base_url = record
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| gemini::DEFAULT_BASE_URL.to_string());
+                Ok(Arc::new(
+                    gemini::GeminiProvider::new(&base_url, api_key)
+                        .with_provider_id(record.id.clone()),
+                ))
             }
             "echo" => Ok(Arc::new(EchoProvider)),
             other => Err(anyhow!("unknown provider kind: {other}")),
@@ -209,6 +162,68 @@ impl Provider for EchoProvider {
     }
 }
 
+/// Error type that carries provider failure classification info.
+/// Used by the agent run loop to emit typed provider failure events.
+#[derive(Debug, Clone)]
+pub struct ProviderFailureError {
+    pub provider_id: String,
+    pub model: String,
+    pub kind: openai_format::ProviderFailureKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for ProviderFailureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider error: {}", self.message)
+    }
+}
+
+impl std::error::Error for ProviderFailureError {}
+
+impl ProviderFailureError {
+    pub fn to_event(&self) -> crate::event::Event {
+        use openai_format::ProviderFailureKind;
+        match &self.kind {
+            ProviderFailureKind::RateLimited { retry_after_secs } => {
+                crate::event::Event::ProviderRateLimited {
+                    provider_id: self.provider_id.clone(),
+                    model: self.model.clone(),
+                    retry_after_secs: *retry_after_secs,
+                    message: self.message.clone(),
+                }
+            }
+            ProviderFailureKind::AuthFailed(status) => crate::event::Event::ProviderAuthFailed {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+                status: *status,
+            },
+            ProviderFailureKind::ModelNotFound => crate::event::Event::ProviderModelNotFound {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+            },
+            ProviderFailureKind::ContextOverflow {
+                requested_tokens,
+                limit_tokens,
+            } => crate::event::Event::ProviderContextOverflow {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+                requested_tokens: *requested_tokens,
+                limit_tokens: *limit_tokens,
+                message: self.message.clone(),
+            },
+            ProviderFailureKind::Unavailable => crate::event::Event::ProviderUnavailable {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+                message: self.message.clone(),
+            },
+            ProviderFailureKind::BillingError => crate::event::Event::ProviderBillingError {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+            },
+        }
+    }
+}
+
 pub fn mask(key: &str) -> String {
     if key.len() <= 8 {
         return "***".to_string();
@@ -272,6 +287,17 @@ mod tests {
         };
         let openai_prov = registry.build_from_record(&openai_record);
         assert!(openai_prov.is_ok());
+
+        let anthropic_record = ProviderRecord {
+            id: "my-anthropic".to_string(),
+            kind: "anthropic".to_string(),
+            base_url: None,
+            model: Some("claude-3-5-haiku-latest".to_string()),
+            secret_ref: None,
+            api_key: None,
+        };
+        let anthropic_prov = registry.build_from_record(&anthropic_record);
+        assert!(anthropic_prov.is_ok());
 
         Ok(())
     }

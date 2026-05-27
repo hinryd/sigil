@@ -93,7 +93,7 @@ error: ws connect ws://127.0.0.1:7878/ws?token=...: ...
 **Cause**: The Sigil server is not running, or the token is wrong.
 
 **Fix**:
-1. Start the server: `sigil serve`
+1. Start the server: `sigil-server` (preferred) or `sigil serve` (compatibility shim)
 2. Verify health: `curl http://127.0.0.1:7878/health`
 3. Check the token: `sigil health` (should return `ok`)
 4. If the token is wrong, set `SIGIL_TOKEN` or `--token-file` correctly

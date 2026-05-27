@@ -4,6 +4,7 @@ use serde_json::json;
 use sigil_client::{
     Client, CreateAdapter, CreateAgent, CreateProvider, CreateSession, UpdateAgent, UpdateProvider,
 };
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -42,6 +43,8 @@ enum Command {
         session: Option<String>,
         message: String,
     },
+    /// Interactive local model REPL using an OpenRouter-compatible provider.
+    Repl(ReplArgs),
     /// Health check.
     Health,
     /// Auth token management.
@@ -98,6 +101,24 @@ enum Command {
     },
 }
 
+#[derive(Parser, Debug)]
+struct ReplArgs {
+    #[arg(long, default_value = "openrouter")]
+    provider_id: String,
+    #[arg(long, default_value = "openrouter-free")]
+    agent_id: String,
+    #[arg(long, default_value = "OpenRouter Free")]
+    name: String,
+    #[arg(long, default_value = "openrouter/free")]
+    model: String,
+    #[arg(long, default_value = "https://openrouter.ai/api/v1")]
+    base_url: String,
+    #[arg(long, env = "OPENROUTER_API_KEY")]
+    api_key: Option<String>,
+    #[arg(long, default_value = "You are a concise, helpful assistant.")]
+    system: String,
+}
+
 #[derive(Subcommand, Debug)]
 enum StoreAction {
     /// Backup the database to a file.
@@ -114,13 +135,16 @@ enum StoreAction {
 struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:7878")]
     bind: String,
-    #[arg(long, default_value_os_t = default_db_path())]
+    #[arg(long, default_value_os_t = sigil_server::default_db_path())]
     db: PathBuf,
-    /// Skip auto-mint of the first token on a fresh database.
+    /// Mint a bootstrap token on a fresh database. Off by default for the local MVP.
     #[arg(long)]
+    bootstrap_token: bool,
+    /// Legacy no-op compatibility flag; local MVP defaults to no bootstrap token.
+    #[arg(long, hide = true)]
     no_bootstrap_token: bool,
     /// Where to write the bootstrap token. Defaults to ~/.sigil/token.
-    #[arg(long, default_value_os_t = default_token_path())]
+    #[arg(long, default_value_os_t = sigil_server::default_token_path())]
     token_file: PathBuf,
 }
 
@@ -130,6 +154,8 @@ enum TokenAction {
     Mint {
         #[arg(long)]
         label: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scopes: Vec<String>,
     },
     /// List existing tokens (preview only).
     List,
@@ -316,6 +342,7 @@ async fn main() -> Result<()> {
             session,
             message,
         } => invoke(&client, &agent, session.as_deref(), &message).await,
+        Command::Repl(args) => repl(&client, args).await,
         Command::Health => {
             println!("{}", client.health().await?);
             Ok(())
@@ -338,168 +365,264 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(args: &ServeArgs) -> Result<()> {
-    use sigil_server::{
-        DefaultBootstrap, LogBus, LogLayer, ProviderRegistry, Runtime, Store, ToolRegistry,
-        bootstrap_defaults,
-    };
-    use std::sync::Arc;
-    use tokio::sync::broadcast;
-    use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::util::SubscriberInitExt;
-
-    let log_bus = Arc::new(LogBus::new(2048));
-    let _ = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,sigil_server=debug")),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .with(LogLayer::new(log_bus.clone()))
-        .try_init();
-
-    let store = Arc::new(Store::open(&args.db)?);
-    let providers = Arc::new(ProviderRegistry::new());
-    let tools = Arc::new(ToolRegistry::with_defaults());
-    let (bus, _) = broadcast::channel(1024);
-    let runtime = Arc::new(Runtime::new(store.clone(), providers, tools, bus, log_bus));
-
-    bootstrap_defaults(&runtime, &DefaultBootstrap::default())?;
-
-    if !args.no_bootstrap_token && store.count_auth_tokens()? == 0 {
-        let token = store.mint_auth_token(Some("bootstrap".to_string()))?;
-        write_token_file(&args.token_file, &token.token)?;
-        println!("==============================================");
-        println!(
-            "first-run token (also written to {}):",
-            args.token_file.display()
-        );
-        println!("  {}", token.token);
-        println!("==============================================");
-    }
-
     let addr: std::net::SocketAddr = args.bind.parse()?;
-    println!("sigil listening on http://{addr}  db={}", args.db.display());
-
-    let serve_fut = sigil_server::serve(runtime, addr);
-    tokio::select! {
-        result = serve_fut => result,
-        _ = tokio::signal::ctrl_c() => {
-            println!("\nshutting down");
-            Ok(())
-        }
-    }
+    sigil_server::run_server(sigil_server::ServerConfig {
+        host: addr.ip(),
+        port: addr.port(),
+        db_path: args.db.clone(),
+        token_file: args.token_file.clone(),
+        bootstrap_token: args.bootstrap_token && !args.no_bootstrap_token,
+    })
+    .await
 }
 
 async fn invoke(client: &Client, agent: &str, session: Option<&str>, message: &str) -> Result<()> {
-    use sigil_client::StreamMessage;
-
-    let mut stream = client.open_stream().await?;
-    let topic = match session {
-        Some(id) => format!("events.session.{id}"),
-        None => "events".to_string(),
-    };
-    stream.subscribe(topic, None).await?;
-    stream
-        .invoke(agent, session.map(|s| s.to_string()), message, json!({}))
+    let mut stream = client
+        .stream_chat(sigil_client::ChatStreamParams {
+            agent_id: agent.to_string(),
+            session_id: session.map(str::to_string),
+            message: message.to_string(),
+            metadata: json!({}),
+        })
         .await?;
 
-    let mut our_run_id: Option<String> = None;
-    let mut in_delta = false;
-    while let Some(message) = stream.next().await {
-        let message = message?;
-        match message {
-            StreamMessage::Subscribed { .. }
-            | StreamMessage::Unsubscribed { .. }
-            | StreamMessage::Lagged { .. } => {}
-            StreamMessage::Error { error } => return Err(anyhow!("server error: {error}")),
-            StreamMessage::Log { .. } => {}
-            StreamMessage::Event { data: event, .. } => {
-                if our_run_id.is_none() && event.kind == "agent_invoked" {
-                    our_run_id = Some(event.run_id.clone());
-                }
-                if let Some(rid) = our_run_id.as_deref()
-                    && event.run_id != rid
-                {
-                    continue;
-                }
-
-                if in_delta && event.kind != "assistant_delta" {
-                    println!();
-                    in_delta = false;
-                }
-
-                match event.kind.as_str() {
-                    "user_message" => {
-                        let content = event.payload["content"].as_str().unwrap_or("");
-                        println!("[user_message] {}", content);
-                    }
-                    "assistant_delta" => {
-                        let content = event.payload["content"].as_str().unwrap_or("");
-                        print!("{}", content);
-                        use std::io::Write;
-                        let _ = std::io::stdout().flush();
-                        in_delta = true;
-                    }
-                    "assistant_message" => {
-                        // Skip printing as it is handled by assistant_delta
-                    }
-                    "tool_call_started" => {
-                        let name = event.payload["name"].as_str().unwrap_or("");
-                        println!("[tool:{name}] {}", event.payload["args"]);
-                    }
-                    "tool_call_finished" => {
-                        let name = event.payload["name"].as_str().unwrap_or("");
-                        let output = event.payload["output"].as_str().unwrap_or("");
-                        println!("[tool:{name} done] {output}");
-                    }
-                    "tool_call_failed" => {
-                        let name = event.payload["name"].as_str().unwrap_or("");
-                        let err = event.payload["error"].as_str().unwrap_or("");
-                        println!("[tool:{name} failed] {err}");
-                    }
-                    "run_finished" => return Ok(()),
-                    "run_failed" => {
-                        let err = event.payload["error"].as_str().unwrap_or("");
-                        return Err(anyhow!("run failed: {err}"));
-                    }
-                    _ => {}
+    let mut printed = false;
+    while let Some(next) = stream.next_event().await {
+        let event = next?;
+        match event.kind.as_str() {
+            "assistant_delta" => {
+                let content = event.payload["content"].as_str().unwrap_or("");
+                print!("{content}");
+                io::stdout().flush()?;
+                printed = true;
+            }
+            "assistant_message" if !printed => {
+                let content = event.payload["content"].as_str().unwrap_or("");
+                if !content.is_empty() {
+                    print!("{content}");
+                    io::stdout().flush()?;
+                    printed = true;
                 }
             }
+            "run_finished" => {
+                if printed {
+                    println!();
+                }
+                return Ok(());
+            }
+            "run_failed" => {
+                let err = event.payload["error"].as_str().unwrap_or("run failed");
+                return Err(anyhow!("run failed: {err}"));
+            }
+            _ => {}
         }
+    }
+
+    Err(anyhow!("stream ended before run finished"))
+}
+
+async fn repl(client: &Client, args: ReplArgs) -> Result<()> {
+    client.health().await?;
+    ensure_repl_provider(client, &args).await?;
+    ensure_repl_agent(client, &args).await?;
+
+    println!("Sigil REPL");
+    println!(
+        "agent: {}  provider: {}  model: {}",
+        args.agent_id, args.provider_id, args.model
+    );
+    println!("commands: /exit, /quit, /session, /clear, /help");
+
+    let mut session_id: Option<String> = None;
+    loop {
+        let input = prompt_line("sigil> ")?;
+        let message = input.trim();
+        if message.is_empty() {
+            continue;
+        }
+        match message {
+            "/exit" | "/quit" => break,
+            "/help" => {
+                println!("/exit or /quit  leave the REPL");
+                println!("/session        print the current session id");
+                println!("/clear          start a new session");
+                println!("anything else   send a message to the model");
+                continue;
+            }
+            "/session" => {
+                println!("session: {}", session_id.as_deref().unwrap_or("<new>"));
+                continue;
+            }
+            "/clear" => {
+                session_id = None;
+                println!("started a new session");
+                continue;
+            }
+            _ => {}
+        }
+
+        match repl_turn(client, &args.agent_id, session_id.as_deref(), message).await {
+            Ok(next_session_id) => session_id = Some(next_session_id),
+            Err(error) => eprintln!("error: {error:#}"),
+        }
+    }
+
+    Ok(())
+}
+
+async fn ensure_repl_provider(client: &Client, args: &ReplArgs) -> Result<()> {
+    let existing = client.get_provider(&args.provider_id).await.ok();
+    let needs_key = existing
+        .as_ref()
+        .map(|provider| !provider.has_api_key)
+        .unwrap_or(true);
+    let api_key = match &args.api_key {
+        Some(key) if !key.trim().is_empty() => Some(key.trim().to_string()),
+        _ if needs_key => {
+            let entered = prompt_line("OpenRouter API key: ")?;
+            let key = entered.trim().to_string();
+            if key.is_empty() {
+                return Err(anyhow!("OpenRouter API key is required for this provider"));
+            }
+            Some(key)
+        }
+        _ => None,
+    };
+
+    if existing.is_some() {
+        client
+            .update_provider(
+                &args.provider_id,
+                &UpdateProvider {
+                    kind: Some("openai".to_string()),
+                    base_url: Some(args.base_url.clone()),
+                    model: Some(args.model.clone()),
+                    secret_ref: None,
+                    api_key,
+                    clear_api_key: false,
+                },
+            )
+            .await?;
+    } else {
+        client
+            .create_provider(&CreateProvider {
+                id: Some(args.provider_id.clone()),
+                kind: "openai".to_string(),
+                base_url: Some(args.base_url.clone()),
+                model: Some(args.model.clone()),
+                secret_ref: None,
+                api_key,
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn ensure_repl_agent(client: &Client, args: &ReplArgs) -> Result<()> {
+    let existing = client.get_agent(&args.agent_id).await.ok();
+    if existing.is_some() {
+        client
+            .update_agent(
+                &args.agent_id,
+                &UpdateAgent {
+                    name: Some(args.name.clone()),
+                    system_prompt: Some(args.system.clone()),
+                    provider_id: Some(args.provider_id.clone()),
+                    model: Some(args.model.clone()),
+                    tool_allowlist: Some(Vec::new()),
+                    policy: Some(json!({})),
+                },
+            )
+            .await?;
+    } else {
+        client
+            .create_agent(&CreateAgent {
+                id: Some(args.agent_id.clone()),
+                name: args.name.clone(),
+                system_prompt: args.system.clone(),
+                provider_id: args.provider_id.clone(),
+                model: args.model.clone(),
+                tool_allowlist: Vec::new(),
+                policy: json!({}),
+            })
+            .await?;
     }
     Ok(())
 }
 
-async fn logs_cmd(client: &Client, level: &str) -> Result<()> {
-    use sigil_client::StreamMessage;
-    let mut stream = client.open_stream().await?;
-    stream.subscribe_logs(level).await?;
-    while let Some(message) = stream.next().await {
-        match message? {
-            StreamMessage::Log { data, .. } => {
-                let fields = if data.fields.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " {}",
-                        serde_json::to_string(&data.fields).unwrap_or_default()
-                    )
-                };
-                println!(
-                    "{} {} {} {}{}",
-                    data.created_at, data.level, data.target, data.message, fields
-                );
+async fn repl_turn(
+    client: &Client,
+    agent_id: &str,
+    session_id: Option<&str>,
+    message: &str,
+) -> Result<String> {
+    let mut stream = client
+        .stream_chat(sigil_client::ChatStreamParams {
+            agent_id: agent_id.to_string(),
+            session_id: session_id.map(str::to_string),
+            message: message.to_string(),
+            metadata: json!({}),
+        })
+        .await?;
+
+    let next_session_id = stream.started().session_id.clone();
+    let mut printed = false;
+
+    while let Some(next) = stream.next_event().await {
+        let event = next?;
+        match event.kind.as_str() {
+            "assistant_delta" => {
+                let content = event.payload["content"].as_str().unwrap_or("");
+                print!("{content}");
+                io::stdout().flush()?;
+                printed = true;
             }
-            StreamMessage::Error { error } => return Err(anyhow!("server error: {error}")),
+            "assistant_message" if !printed => {
+                let content = event.payload["content"].as_str().unwrap_or("");
+                if !content.is_empty() {
+                    print!("{content}");
+                    io::stdout().flush()?;
+                    printed = true;
+                }
+            }
+            "run_finished" => {
+                if printed {
+                    println!();
+                }
+                return Ok(next_session_id);
+            }
+            "run_failed" => {
+                let error = event.payload["error"].as_str().unwrap_or("run failed");
+                return Err(anyhow!(error.to_string()));
+            }
             _ => {}
         }
     }
-    Ok(())
+
+    Err(anyhow!("stream ended before run finished"))
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim_end_matches(['\r', '\n']).to_string())
+}
+
+async fn logs_cmd(_client: &Client, _level: &str) -> Result<()> {
+    Err(anyhow!("logs RPC is not part of the CLI/REPL JSON-RPC MVP"))
 }
 
 async fn token_cmd(client: &Client, action: TokenAction) -> Result<()> {
     match action {
-        TokenAction::Mint { label } => {
+        TokenAction::Mint { label, scopes } => {
+            if !scopes.is_empty() {
+                return Err(anyhow!(
+                    "token scopes are parked during the local MVP stabilization"
+                ));
+            }
             let token = client.mint_token(label).await?;
             print_json(&token)
         }
@@ -737,26 +860,10 @@ fn init_tracing() {
         .try_init();
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-fn default_db_path() -> PathBuf {
-    home_dir()
-        .map(|h| h.join(".sigil").join("sigil.db"))
-        .unwrap_or_else(|| PathBuf::from(".sigil/sigil.db"))
-}
-
-fn default_token_path() -> PathBuf {
-    home_dir()
-        .map(|h| h.join(".sigil").join("token"))
-        .unwrap_or_else(|| PathBuf::from(".sigil/token"))
-}
-
 fn read_token_file(explicit: Option<&std::path::Path>) -> Option<String> {
     let path = explicit
         .map(PathBuf::from)
-        .unwrap_or_else(default_token_path);
+        .unwrap_or_else(sigil_server::default_token_path);
     let value = std::fs::read_to_string(&path).ok()?;
     let trimmed = value.trim().to_string();
     if trimmed.is_empty() {
@@ -764,23 +871,6 @@ fn read_token_file(explicit: Option<&std::path::Path>) -> Option<String> {
     } else {
         Some(trimmed)
     }
-}
-
-fn write_token_file(path: &std::path::Path, token: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
-    }
-    Ok(())
 }
 
 async fn store_cmd(client: &Client, action: StoreAction) -> Result<()> {
@@ -811,28 +901,94 @@ async fn store_cmd(client: &Client, action: StoreAction) -> Result<()> {
 }
 
 async fn approve_cmd(
-    client: &Client,
-    approval_id: String,
-    scope: Option<String>,
-    entry: Option<String>,
+    _client: &Client,
+    _approval_id: String,
+    _scope: Option<String>,
+    _entry: Option<String>,
 ) -> Result<()> {
-    let mut stream = client.open_stream().await?;
-    stream
-        .send(&sigil_client::Command::Approve {
-            approval_id,
-            scope,
-            entry,
-        })
-        .await?;
-    println!("sent approval");
-    Ok(())
+    Err(anyhow!(
+        "approval RPC is not part of the CLI/REPL JSON-RPC MVP"
+    ))
 }
 
-async fn reject_cmd(client: &Client, approval_id: String) -> Result<()> {
-    let mut stream = client.open_stream().await?;
-    stream
-        .send(&sigil_client::Command::Reject { approval_id })
-        .await?;
-    println!("sent rejection");
-    Ok(())
+async fn reject_cmd(_client: &Client, _approval_id: String) -> Result<()> {
+    Err(anyhow!(
+        "approval RPC is not part of the CLI/REPL JSON-RPC MVP"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sigil_serve_keeps_legacy_flag_compatibility() {
+        let cli = Cli::parse_from([
+            "sigil",
+            "serve",
+            "--bind",
+            "127.0.0.1:9000",
+            "--db",
+            "./tmp.db",
+            "--token-file",
+            "./tmp.token",
+            "--no-bootstrap-token",
+        ]);
+
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(args.bind, "127.0.0.1:9000");
+        assert_eq!(args.db, PathBuf::from("./tmp.db"));
+        assert_eq!(args.token_file, PathBuf::from("./tmp.token"));
+        assert!(args.no_bootstrap_token);
+    }
+
+    #[test]
+    fn repl_defaults_to_openrouter_free() {
+        let cli = Cli::parse_from(["sigil", "repl"]);
+
+        let Command::Repl(args) = cli.command else {
+            panic!("expected repl command");
+        };
+
+        assert_eq!(args.provider_id, "openrouter");
+        assert_eq!(args.agent_id, "openrouter-free");
+        assert_eq!(args.model, "openrouter/free");
+        assert_eq!(args.base_url, "https://openrouter.ai/api/v1");
+        assert!(args.api_key.is_none());
+    }
+
+    #[test]
+    fn token_mint_parses_scopes_from_csv_and_repeated_flags() {
+        let cli = Cli::parse_from([
+            "sigil",
+            "token",
+            "mint",
+            "--label",
+            "bot",
+            "--scopes",
+            "read,invoke",
+            "--scopes",
+            "manage_tokens",
+        ]);
+
+        let Command::Token {
+            action: TokenAction::Mint { label, scopes },
+        } = cli.command
+        else {
+            panic!("expected token mint command");
+        };
+
+        assert_eq!(label.as_deref(), Some("bot"));
+        assert_eq!(
+            scopes,
+            vec![
+                "read".to_string(),
+                "invoke".to_string(),
+                "manage_tokens".to_string()
+            ]
+        );
+    }
 }

@@ -13,4 +13,8 @@ reqwest = { workspace = true, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
-sigil-server = { path = "../sigil-server" }
+sigil-core = { path = "../sigil-core" }
+sigil-protocol = { path = "../sigil-protocol" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

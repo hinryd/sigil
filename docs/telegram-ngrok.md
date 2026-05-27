@@ -4,13 +4,19 @@ This guide walks through running a Telegram bot connected to Sigil through a pub
 
 ## Prerequisites
 
-- A running Sigil server (`sigil serve`)
+- A running Sigil server (`sigil-server`; `sigil serve` still works as a compatibility shim)
 - [ngrok](https://ngrok.com/download) installed
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 
 ## Step-by-step
 
 ### 1. Start Sigil
+
+```bash
+sigil-server
+```
+
+Compatibility shim:
 
 ```bash
 sigil serve

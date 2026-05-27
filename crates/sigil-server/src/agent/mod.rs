@@ -7,85 +7,40 @@ use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use sigil_core::{AgentRecord, Message, Role, ToolRequest};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolRequest {
-    pub call_id: String,
-    pub name: String,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RunBudget {
+    pub max_steps: usize,
+    pub max_wall_time_secs: u64,
+    pub max_tool_calls: usize,
+    pub max_prompt_tokens: usize,
+    pub max_completion_tokens: usize,
     #[serde(default)]
-    pub args: Value,
+    pub used: RunBudgetUsage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Message {
-    pub role: Role,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RunBudgetUsage {
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
 }
 
-impl Message {
-    pub fn system(content: impl Into<String>) -> Self {
+impl Default for RunBudget {
+    fn default() -> Self {
         Self {
-            role: Role::System,
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
+            max_steps: 12,
+            max_wall_time_secs: 300,
+            max_tool_calls: 24,
+            max_prompt_tokens: 8000,
+            max_completion_tokens: 4000,
+            used: RunBudgetUsage::default(),
         }
     }
-
-    pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }
-    }
-
-    pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolRequest>) -> Self {
-        Self {
-            role: Role::Assistant,
-            content: content.into(),
-            tool_calls,
-            tool_call_id: None,
-        }
-    }
-
-    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            role: Role::Tool,
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: Some(call_id.into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AgentRecord {
-    pub id: String,
-    pub name: String,
-    pub system_prompt: String,
-    pub provider_id: String,
-    pub model: String,
-    #[serde(default)]
-    pub tool_allowlist: Vec<String>,
-    #[serde(default)]
-    pub policy: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +403,13 @@ impl Agent {
                             call_id: request.call_id.clone(),
                             name: request.name.clone(),
                             output: output.clone(),
+                            model_output: output.clone(),
+                            output_pruned: false,
+                            original_chars: output.len(),
+                            included_chars: output.len(),
+                            output_strategy: "none".to_string(),
+                            artifact_id: None,
+                            omitted_ranges: vec![],
                         }))
                         .await?;
                         messages.push(Message::tool_result(request.call_id, output));
