@@ -19,12 +19,12 @@ mod sessions;
 
 pub use chat::ChatStream;
 pub use sigil_core::{
-    AdapterView, AgentRecord, AuthToken, AuthTokenSummary, ChatTurn, Policy, ProviderView,
-    SessionRecord, StoredEvent,
+    AgentRecord, AuthToken, AuthTokenSummary, ChatTurn, Policy, ProviderView, SessionRecord,
+    StoredEvent,
 };
 pub use sigil_protocol::{
-    ChatStreamParams, CreateAdapter, CreateAgent, CreateProvider, CreateSession, EventReplayParams,
-    UpdateAdapter, UpdateAgent, UpdateProvider,
+    ChatStreamParams, CreateAgent, CreateProvider, CreateSession, EventReplayParams, UpdateAgent,
+    UpdateProvider,
 };
 
 pub(crate) type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
@@ -56,54 +56,6 @@ impl Client {
 
     pub async fn health(&self) -> Result<String> {
         self.rpc("runtime.health", json!({})).await
-    }
-
-    pub async fn list_adapters(&self) -> Result<Vec<AdapterView>> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn get_adapter(&self, _id: &str) -> Result<AdapterView> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn adapter_config(&self, _id: &str, _reveal: bool) -> Result<Value> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn create_adapter(&self, _body: &CreateAdapter) -> Result<AdapterView> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn update_adapter(&self, _id: &str, _body: &UpdateAdapter) -> Result<AdapterView> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn delete_adapter(&self, _id: &str) -> Result<()> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn enable_adapter(&self, _id: &str) -> Result<AdapterView> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
-    }
-
-    pub async fn disable_adapter(&self, _id: &str) -> Result<AdapterView> {
-        Err(anyhow!(
-            "adapter RPC is not part of the CLI/REPL JSON-RPC MVP"
-        ))
     }
 
     pub async fn list_tokens(&self) -> Result<Vec<AuthTokenSummary>> {

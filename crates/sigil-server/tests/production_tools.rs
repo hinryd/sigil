@@ -1,10 +1,9 @@
 #![allow(unused_imports)]
 
 use serde_json::json;
-use sigil_server::policy::{Policy, get_home_dir};
 use sigil_server::{
-    EditFileTool, LogBus, ProviderRegistry, ReadFileTool, RunContext, Runtime, ShellTool, Store,
-    Tool, ToolRegistry, WriteFileTool,
+    ApprovalRegistry, EditFileTool, LogBus, Policy, ProviderRegistry, ReadFileTool, RunContext,
+    Runtime, ShellTool, Store, Tool, ToolRegistry, WriteFileTool, get_home_dir,
 };
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -20,7 +19,7 @@ fn create_run_context(allowed_paths: Vec<std::path::PathBuf>, shell_allowed: boo
     });
     let cancellation = CancellationToken::new();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let approvals = Arc::new(sigil_server::runtime::ApprovalRegistry::new());
+    let approvals = Arc::new(ApprovalRegistry::new());
     RunContext {
         policy,
         cancellation,

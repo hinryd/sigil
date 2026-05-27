@@ -5,7 +5,6 @@ members = [
     "crates/sigil-server",
     "crates/sigil-client",
     "crates/sigil",
-    "crates/sigil-adapter",
     "apps/desktop/src-tauri",
 ]
 resolver = "2"

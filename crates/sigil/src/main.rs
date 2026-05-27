@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use sigil_client::{
-    Client, CreateAdapter, CreateAgent, CreateProvider, CreateSession, UpdateAgent, UpdateProvider,
+    Client, CreateAgent, CreateProvider, CreateSession, UpdateAgent, UpdateProvider,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -61,11 +61,6 @@ enum Command {
     Provider {
         #[command(subcommand)]
         action: ProviderAction,
-    },
-    /// Adapter management.
-    Adapter {
-        #[command(subcommand)]
-        action: AdapterAction,
     },
     /// Session management.
     Session {
@@ -242,65 +237,6 @@ enum ProviderAction {
 }
 
 #[derive(Subcommand, Debug)]
-enum AdapterAction {
-    List,
-    /// Show adapter config (secrets masked unless --reveal is set).
-    Config {
-        id: String,
-        #[arg(long)]
-        reveal: bool,
-    },
-    /// Configure and register an adapter.
-    Setup {
-        #[command(subcommand)]
-        kind: AdapterKind,
-    },
-    Enable {
-        id: String,
-    },
-    Disable {
-        id: String,
-    },
-    Delete {
-        id: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum AdapterKind {
-    Telegram {
-        #[arg(long, default_value = "telegram")]
-        id: String,
-        #[arg(long)]
-        bot_token: String,
-        #[arg(long)]
-        public_url: String,
-        #[arg(long, default_value = "/telegram/webhook")]
-        path: String,
-        #[arg(long, default_value = "0.0.0.0:8081")]
-        bind: String,
-        #[arg(long)]
-        webhook_secret: Option<String>,
-        #[arg(long)]
-        user_id: Option<i64>,
-        #[arg(long, default_value = "default")]
-        agent: String,
-        #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
-        enabled: bool,
-    },
-    Discord {
-        #[arg(long, default_value = "discord")]
-        id: String,
-        #[arg(long)]
-        bot_token: String,
-        #[arg(long, default_value = "default")]
-        agent: String,
-        #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
-        enabled: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 enum SessionAction {
     List,
     Create {
@@ -350,7 +286,6 @@ async fn main() -> Result<()> {
         Command::Token { action } => token_cmd(&client, action).await,
         Command::Agent { action } => agent_cmd(&client, action).await,
         Command::Provider { action } => provider_cmd(&client, action).await,
-        Command::Adapter { action } => adapter_cmd(&client, action).await,
         Command::Logs { level } => logs_cmd(&client, &level).await,
         Command::Session { action } => session_cmd(&client, action).await,
         Command::Events { after, limit } => print_json(&client.events(after, limit).await?),
@@ -753,70 +688,6 @@ async fn provider_cmd(client: &Client, action: ProviderAction) -> Result<()> {
         }
         ProviderAction::Delete { id } => {
             client.delete_provider(&id).await?;
-            println!("deleted");
-            Ok(())
-        }
-    }
-}
-
-async fn adapter_cmd(client: &Client, action: AdapterAction) -> Result<()> {
-    match action {
-        AdapterAction::List => print_json(&client.list_adapters().await?),
-        AdapterAction::Config { id, reveal } => {
-            print_json(&client.adapter_config(&id, reveal).await?)
-        }
-        AdapterAction::Setup { kind } => {
-            let (id, adapter_kind, enabled, config) = match kind {
-                AdapterKind::Telegram {
-                    id,
-                    bot_token,
-                    public_url,
-                    path,
-                    bind,
-                    webhook_secret,
-                    user_id,
-                    agent,
-                    enabled,
-                } => (
-                    id,
-                    "telegram".to_string(),
-                    enabled,
-                    json!({
-                        "bot_token": bot_token,
-                        "public_url": public_url,
-                        "path": path,
-                        "bind": bind,
-                        "webhook_secret": webhook_secret,
-                        "user_id": user_id,
-                        "agent": agent,
-                    }),
-                ),
-                AdapterKind::Discord {
-                    id,
-                    bot_token,
-                    agent,
-                    enabled,
-                } => (
-                    id,
-                    "discord".to_string(),
-                    enabled,
-                    json!({ "bot_token": bot_token, "agent": agent }),
-                ),
-            };
-            let view = client
-                .create_adapter(&CreateAdapter {
-                    id: Some(id),
-                    kind: adapter_kind,
-                    enabled,
-                    config,
-                })
-                .await?;
-            print_json(&view)
-        }
-        AdapterAction::Enable { id } => print_json(&client.enable_adapter(&id).await?),
-        AdapterAction::Disable { id } => print_json(&client.disable_adapter(&id).await?),
-        AdapterAction::Delete { id } => {
-            client.delete_adapter(&id).await?;
             println!("deleted");
             Ok(())
         }

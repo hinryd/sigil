@@ -1,7 +1,7 @@
 use crate::agent::Agent;
 use crate::agent::Message;
 use crate::agent::RunBudget;
-use crate::tool::RunContext;
+use crate::harness::tools::RunContext;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, VecDeque};
@@ -56,6 +56,13 @@ impl ActiveRunHandle {
     pub fn new(run_id: String, state: Arc<Mutex<ActiveRunState>>) -> Self {
         Self { run_id, state }
     }
+
+    pub fn state(&self) -> ActiveRunState {
+        self.state
+            .lock()
+            .expect("active run state lock poisoned")
+            .clone()
+    }
 }
 
 /// A pending run waiting in the FIFO queue.
@@ -69,7 +76,7 @@ pub struct PendingRun {
     pub message: String,
     pub context_messages: Vec<Message>,
     pub history: Vec<Message>,
-    pub sink: Arc<dyn crate::event::EventSink>,
+    pub sink: Arc<dyn crate::events::EventSink>,
     pub ctx: RunContext,
     pub budget: RunBudget,
     pub active_run_handle: Option<ActiveRunHandle>,
@@ -221,12 +228,12 @@ impl RunRegistry {
         self.queue.lock().unwrap().len()
     }
 
-    /// Notify the dequeue task that permits may be available.
+    /// Notify the dequeue worker that permits may be available.
     pub fn notify(&self) {
         self.notify.notify_one();
     }
 
-    /// Returns a reference to the notify for the dequeue background task.
+    /// Returns a reference to the notify for the dequeue background worker.
     pub fn notify_ref(&self) -> &Notify {
         &self.notify
     }
@@ -244,7 +251,7 @@ impl RunRegistry {
     pub fn try_dequeue(&self) -> Option<PendingRun> {
         let mut queue = self.queue.lock().unwrap();
         // Simple FIFO: check the front. If its provider is at capacity, we can't dispatch it.
-        // For MVP, just pop front; the dequeue task retries on notify.
+        // For MVP, just pop front; the dequeue worker retries on notify.
         let front = queue.front()?;
         let provider_id = &front.provider_id;
         // Try to acquire permits — if both work, we can dispatch this run.

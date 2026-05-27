@@ -54,7 +54,6 @@ pub fn bootstrap_defaults(runtime: &Runtime, defaults: &DefaultBootstrap) -> Res
             model: defaults.model.clone(),
             tool_allowlist: defaults.tools.clone(),
             policy: serde_json::json!({}),
-            default_skills: Vec::new(),
         })?;
     }
 

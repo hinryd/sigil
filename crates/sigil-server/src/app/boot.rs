@@ -1,10 +1,9 @@
-use crate::log::{LogBus, LogLayer};
+use crate::app::defaults::{DefaultBootstrap, bootstrap_defaults};
+use crate::harness::tools::ToolRegistry;
+use crate::logs::{LogBus, LogLayer};
 use crate::provider::ProviderRegistry;
 use crate::runtime::Runtime;
-use crate::server::{DefaultBootstrap, bootstrap_defaults};
-use crate::skill::SkillRecord;
 use crate::store::Store;
-use crate::tool::ToolRegistry;
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -41,82 +40,6 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<()> {
         perms.set_mode(0o600);
         std::fs::set_permissions(path, perms)?;
     }
-    Ok(())
-}
-
-pub fn seed_builtin_skills(store: &Store) -> Result<()> {
-    if !store.list_all_skills()?.is_empty() {
-        return Ok(());
-    }
-
-    let now = chrono::Utc::now().to_rfc3339();
-
-    let skills = vec![
-        SkillRecord {
-            id: crate::agent::new_id("sk"),
-            name: "tdd".to_string(),
-            description: "Test-driven development workflow".to_string(),
-            kind: "builtin".to_string(),
-            instructions:
-                "Write failing test first, then minimal code to pass, then refactor while green"
-                    .to_string(),
-            required_tools: vec![
-                "read_file".to_string(),
-                "write_file".to_string(),
-                "shell".to_string(),
-            ],
-            examples: vec![],
-            scope: "global".to_string(),
-            scope_id: None,
-            enabled: true,
-            version: 1,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        },
-        SkillRecord {
-            id: crate::agent::new_id("sk"),
-            name: "diagnose".to_string(),
-            description: "Diagnose bugs and performance regressions".to_string(),
-            kind: "builtin".to_string(),
-            instructions: "Reproduce the bug, isolate root cause, propose fix, verify fix works"
-                .to_string(),
-            required_tools: vec![
-                "read_file".to_string(),
-                "write_file".to_string(),
-                "edit_file".to_string(),
-                "shell".to_string(),
-            ],
-            examples: vec![],
-            scope: "global".to_string(),
-            scope_id: None,
-            enabled: true,
-            version: 1,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        },
-        SkillRecord {
-            id: crate::agent::new_id("sk"),
-            name: "tool-output-review".to_string(),
-            description: "Review and summarize large tool outputs".to_string(),
-            kind: "builtin".to_string(),
-            instructions:
-                "Inspect large tool outputs, extract important facts, write to durable memory"
-                    .to_string(),
-            required_tools: vec!["read_file".to_string(), "memory_write".to_string()],
-            examples: vec![],
-            scope: "global".to_string(),
-            scope_id: None,
-            enabled: true,
-            version: 1,
-            created_at: now.clone(),
-            updated_at: now,
-        },
-    ];
-
-    for skill in skills {
-        store.upsert_skill(&skill)?;
-    }
-
     Ok(())
 }
 
@@ -203,7 +126,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         config.db_path.display()
     );
 
-    let serve_fut = crate::server::serve(started.runtime, started.addr);
+    let serve_fut = crate::api::serve(started.runtime, started.addr);
     tokio::select! {
         result = serve_fut => result,
         _ = tokio::signal::ctrl_c() => {

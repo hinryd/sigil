@@ -24,7 +24,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    sigil_server::boot::run_server(ServerConfig {
+    sigil_server::run_server(ServerConfig {
         host: args.host,
         port: args.port,
         db_path: args.db_path,

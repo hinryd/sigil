@@ -79,8 +79,6 @@ pub struct AgentRecord {
     pub tool_allowlist: Vec<String>,
     #[serde(default)]
     pub policy: Value,
-    #[serde(default)]
-    pub default_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,28 +227,6 @@ pub struct AuthTokenSummary {
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AdapterRecord {
-    pub id: String,
-    pub kind: String,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub config: Value,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdapterView {
-    pub id: String,
-    pub kind: String,
-    pub enabled: bool,
-    pub has_secrets: bool,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

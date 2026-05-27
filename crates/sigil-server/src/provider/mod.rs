@@ -181,42 +181,42 @@ impl std::fmt::Display for ProviderFailureError {
 impl std::error::Error for ProviderFailureError {}
 
 impl ProviderFailureError {
-    pub fn to_event(&self) -> crate::event::Event {
+    pub fn to_event(&self) -> crate::events::Event {
         use openai_format::ProviderFailureKind;
         match &self.kind {
             ProviderFailureKind::RateLimited { retry_after_secs } => {
-                crate::event::Event::ProviderRateLimited {
+                crate::events::Event::ProviderRateLimited {
                     provider_id: self.provider_id.clone(),
                     model: self.model.clone(),
                     retry_after_secs: *retry_after_secs,
                     message: self.message.clone(),
                 }
             }
-            ProviderFailureKind::AuthFailed(status) => crate::event::Event::ProviderAuthFailed {
+            ProviderFailureKind::AuthFailed(status) => crate::events::Event::ProviderAuthFailed {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
                 status: *status,
             },
-            ProviderFailureKind::ModelNotFound => crate::event::Event::ProviderModelNotFound {
+            ProviderFailureKind::ModelNotFound => crate::events::Event::ProviderModelNotFound {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
             },
             ProviderFailureKind::ContextOverflow {
                 requested_tokens,
                 limit_tokens,
-            } => crate::event::Event::ProviderContextOverflow {
+            } => crate::events::Event::ProviderContextOverflow {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
                 requested_tokens: *requested_tokens,
                 limit_tokens: *limit_tokens,
                 message: self.message.clone(),
             },
-            ProviderFailureKind::Unavailable => crate::event::Event::ProviderUnavailable {
+            ProviderFailureKind::Unavailable => crate::events::Event::ProviderUnavailable {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
                 message: self.message.clone(),
             },
-            ProviderFailureKind::BillingError => crate::event::Event::ProviderBillingError {
+            ProviderFailureKind::BillingError => crate::events::Event::ProviderBillingError {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
             },

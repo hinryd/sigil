@@ -1,4 +1,3 @@
-pub mod router;
 pub mod rpc;
 
-pub use router::{router, serve};
+pub use rpc::{router, serve};

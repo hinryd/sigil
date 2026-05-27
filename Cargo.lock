@@ -3583,29 +3583,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sigil-adapter"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "chrono",
- "clap",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "serial_test",
- "sigil-client",
- "sigil-server",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
 name = "sigil-client"
 version = "0.1.0"
 dependencies = [

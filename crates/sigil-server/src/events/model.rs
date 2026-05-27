@@ -1,4 +1,4 @@
-use crate::context::OmittedRange;
+use crate::harness::context::OmittedRange;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,6 @@ pub enum Event {
         original_chars: usize,
         included_chars: usize,
         output_strategy: String,
-        artifact_id: Option<String>,
         omitted_ranges: Vec<OmittedRange>,
     },
     ToolCallFailed {
@@ -122,16 +121,6 @@ pub enum Event {
         completion_tokens: u32,
         model: String,
         run_id: String,
-    },
-    AdapterEnabled {
-        id: String,
-        kind: String,
-    },
-    AdapterDisabled {
-        id: String,
-    },
-    AdapterUpdated {
-        id: String,
     },
     AgentCreated {
         id: String,
@@ -206,22 +195,6 @@ pub enum Event {
         metadata_kind: String,
         metadata_keys: Vec<String>,
     },
-    AdapterConfigured {
-        id: String,
-        kind: String,
-        enabled: bool,
-        has_secrets: bool,
-        config_kind: String,
-        config_keys: Vec<String>,
-    },
-    AdapterDeleted {
-        id: String,
-        kind: String,
-        enabled: bool,
-        has_secrets: bool,
-        config_kind: String,
-        config_keys: Vec<String>,
-    },
     SettingUpdated {
         key: String,
         value_present: bool,
@@ -233,10 +206,6 @@ pub enum Event {
     },
     StoreVacuumed {
         ok: bool,
-    },
-    ProjectScouted {
-        project_id: String,
-        snapshot_id: String,
     },
     TokenMinted {
         id: String,
@@ -287,110 +256,9 @@ pub enum Event {
         provider_id: String,
         model: String,
     },
-    MemoryWritten {
-        id: String,
-        scope: String,
-        scope_id: Option<String>,
-        kind: String,
-        importance: i64,
-        content_preview: String,
-        content_length: usize,
-        metadata_kind: String,
-        metadata_keys: Vec<String>,
-    },
-    MemoryUpdated {
-        id: String,
-        scope: String,
-        scope_id: Option<String>,
-        kind: String,
-        importance: i64,
-        content_preview: String,
-        content_length: usize,
-        metadata_kind: String,
-        metadata_keys: Vec<String>,
-    },
-    MemoryDeleted {
-        id: String,
-        scope: String,
-        scope_id: Option<String>,
-        kind: String,
-        importance: i64,
-        content_preview: String,
-        content_length: usize,
-        metadata_kind: String,
-        metadata_keys: Vec<String>,
-    },
     AgentLoopRetry {
         attempt: u32,
         reason: String,
-    },
-    ArtifactCreated {
-        id: String,
-        scope: String,
-        scope_id: Option<String>,
-        kind: String,
-        name: String,
-        mime_type: String,
-        content_length: usize,
-        metadata_kind: String,
-        metadata_keys: Vec<String>,
-    },
-    ArtifactDeleted {
-        id: String,
-        scope: String,
-        scope_id: Option<String>,
-        kind: String,
-        name: String,
-        mime_type: String,
-        content_length: usize,
-        metadata_kind: String,
-        metadata_keys: Vec<String>,
-    },
-    ContextCompactionCreated {
-        session_id: String,
-        snapshot_id: String,
-        through_event_id: i64,
-    },
-    ContextCompactionFallbackUsed {
-        session_id: String,
-        reason: String,
-    },
-    MemorySearched {
-        query: String,
-        result_count: usize,
-    },
-    SkillCreated {
-        id: String,
-        name: String,
-        kind: String,
-        scope: String,
-        scope_id_present: bool,
-    },
-    SkillUpdated {
-        id: String,
-        name: String,
-        kind: String,
-        scope: String,
-        scope_id_present: bool,
-    },
-    SkillDeleted {
-        id: String,
-        name: String,
-        kind: String,
-        scope: String,
-        scope_id_present: bool,
-    },
-    TaskCreated {
-        id: String,
-        name: String,
-    },
-    TaskUpdated {
-        id: String,
-        name: String,
-    },
-    TaskDeleted {
-        id: String,
-        name: String,
     },
 }
 
@@ -445,9 +313,6 @@ impl Event {
             Self::AgentSpawned { .. } => "agent_spawned",
             Self::ChildRunFinished { .. } => "child_run_finished",
             Self::ProviderUsage { .. } => "provider_usage",
-            Self::AdapterEnabled { .. } => "adapter_enabled",
-            Self::AdapterDisabled { .. } => "adapter_disabled",
-            Self::AdapterUpdated { .. } => "adapter_updated",
             Self::AgentCreated { .. } => "agent_created",
             Self::AgentUpdated { .. } => "agent_updated",
             Self::AgentDeleted { .. } => "agent_deleted",
@@ -456,12 +321,9 @@ impl Event {
             Self::ProviderDeleted { .. } => "provider_deleted",
             Self::SessionCreated { .. } => "session_created",
             Self::SessionDeleted { .. } => "session_deleted",
-            Self::AdapterConfigured { .. } => "adapter_configured",
-            Self::AdapterDeleted { .. } => "adapter_deleted",
             Self::SettingUpdated { .. } => "setting_updated",
             Self::StoreBackupCreated { .. } => "store_backup_created",
             Self::StoreVacuumed { .. } => "store_vacuumed",
-            Self::ProjectScouted { .. } => "project_scouted",
             Self::TokenMinted { .. } => "token_minted",
             Self::TokenRevoked { .. } => "token_revoked",
             Self::AgentLoopRetry { .. } => "agent_loop_retry",
@@ -472,20 +334,6 @@ impl Event {
             Self::ProviderContextOverflow { .. } => "provider_context_overflow",
             Self::ProviderUnavailable { .. } => "provider_unavailable",
             Self::ProviderBillingError { .. } => "provider_billing_error",
-            Self::MemoryWritten { .. } => "memory_written",
-            Self::MemoryUpdated { .. } => "memory_updated",
-            Self::MemoryDeleted { .. } => "memory_deleted",
-            Self::ArtifactCreated { .. } => "artifact_created",
-            Self::ArtifactDeleted { .. } => "artifact_deleted",
-            Self::ContextCompactionCreated { .. } => "context_compaction_created",
-            Self::ContextCompactionFallbackUsed { .. } => "context_compaction_fallback_used",
-            Self::MemorySearched { .. } => "memory_searched",
-            Self::SkillCreated { .. } => "skill_created",
-            Self::SkillUpdated { .. } => "skill_updated",
-            Self::SkillDeleted { .. } => "skill_deleted",
-            Self::TaskCreated { .. } => "task_created",
-            Self::TaskUpdated { .. } => "task_updated",
-            Self::TaskDeleted { .. } => "task_deleted",
         }
     }
 
@@ -533,7 +381,6 @@ impl Event {
                 original_chars,
                 included_chars,
                 output_strategy,
-                artifact_id,
                 omitted_ranges,
             } => {
                 json!({
@@ -545,7 +392,6 @@ impl Event {
                     "original_chars": original_chars,
                     "included_chars": included_chars,
                     "output_strategy": output_strategy,
-                    "artifact_id": artifact_id,
                     "omitted_ranges": omitted_ranges,
                 })
             }
@@ -631,16 +477,6 @@ impl Event {
                 "completion_tokens": completion_tokens,
                 "model": model,
                 "run_id": run_id,
-            }),
-            Self::AdapterEnabled { id, kind } => json!({
-                "id": id,
-                "kind": kind,
-            }),
-            Self::AdapterDisabled { id } => json!({
-                "id": id,
-            }),
-            Self::AdapterUpdated { id } => json!({
-                "id": id,
             }),
             Self::AgentCreated {
                 id,
@@ -739,29 +575,6 @@ impl Event {
                 "metadata_kind": metadata_kind,
                 "metadata_keys": metadata_keys,
             }),
-            Self::AdapterConfigured {
-                id,
-                kind,
-                enabled,
-                has_secrets,
-                config_kind,
-                config_keys,
-            }
-            | Self::AdapterDeleted {
-                id,
-                kind,
-                enabled,
-                has_secrets,
-                config_kind,
-                config_keys,
-            } => json!({
-                "id": id,
-                "kind": kind,
-                "enabled": enabled,
-                "has_secrets": has_secrets,
-                "config_kind": config_kind,
-                "config_keys": config_keys,
-            }),
             Self::SettingUpdated {
                 key,
                 value_present,
@@ -779,13 +592,6 @@ impl Event {
                 "path_basename": path_basename,
             }),
             Self::StoreVacuumed { ok } => json!({ "ok": ok }),
-            Self::ProjectScouted {
-                project_id,
-                snapshot_id,
-            } => json!({
-                "project_id": project_id,
-                "snapshot_id": snapshot_id,
-            }),
             Self::TokenMinted {
                 id,
                 label,
@@ -853,137 +659,9 @@ impl Event {
             Self::ProviderBillingError { provider_id, model } => json!({
                 "provider_id": provider_id, "model": model,
             }),
-            Self::MemoryWritten {
-                id,
-                scope,
-                scope_id,
-                kind,
-                importance,
-                content_preview,
-                content_length,
-                metadata_kind,
-                metadata_keys,
-            }
-            | Self::MemoryUpdated {
-                id,
-                scope,
-                scope_id,
-                kind,
-                importance,
-                content_preview,
-                content_length,
-                metadata_kind,
-                metadata_keys,
-            }
-            | Self::MemoryDeleted {
-                id,
-                scope,
-                scope_id,
-                kind,
-                importance,
-                content_preview,
-                content_length,
-                metadata_kind,
-                metadata_keys,
-            } => json!({
-                "id": id,
-                "scope": scope,
-                "scope_id": scope_id,
-                "kind": kind,
-                "importance": importance,
-                "content_preview": content_preview,
-                "content_length": content_length,
-                "metadata_kind": metadata_kind,
-                "metadata_keys": metadata_keys,
-            }),
             Self::AgentLoopRetry { attempt, reason } => json!({
                 "attempt": attempt,
                 "reason": reason,
-            }),
-            Self::ArtifactCreated {
-                id,
-                scope,
-                scope_id,
-                kind,
-                name,
-                mime_type,
-                content_length,
-                metadata_kind,
-                metadata_keys,
-            }
-            | Self::ArtifactDeleted {
-                id,
-                scope,
-                scope_id,
-                kind,
-                name,
-                mime_type,
-                content_length,
-                metadata_kind,
-                metadata_keys,
-            } => json!({
-                "id": id,
-                "scope": scope,
-                "scope_id": scope_id,
-                "kind": kind,
-                "name": name,
-                "mime_type": mime_type,
-                "content_length": content_length,
-                "metadata_kind": metadata_kind,
-                "metadata_keys": metadata_keys,
-            }),
-            Self::ContextCompactionCreated {
-                session_id,
-                snapshot_id,
-                through_event_id,
-            } => json!({
-                "session_id": session_id,
-                "snapshot_id": snapshot_id,
-                "through_event_id": through_event_id,
-            }),
-            Self::ContextCompactionFallbackUsed { session_id, reason } => json!({
-                "session_id": session_id,
-                "reason": reason,
-            }),
-            Self::MemorySearched {
-                query,
-                result_count,
-            } => json!({
-                "query": query,
-                "result_count": result_count,
-            }),
-            Self::SkillCreated {
-                id,
-                name,
-                kind,
-                scope,
-                scope_id_present,
-            }
-            | Self::SkillUpdated {
-                id,
-                name,
-                kind,
-                scope,
-                scope_id_present,
-            }
-            | Self::SkillDeleted {
-                id,
-                name,
-                kind,
-                scope,
-                scope_id_present,
-            } => json!({
-                "id": id,
-                "name": name,
-                "kind": kind,
-                "scope": scope,
-                "scope_id_present": scope_id_present,
-            }),
-            Self::TaskCreated { id, name }
-            | Self::TaskUpdated { id, name }
-            | Self::TaskDeleted { id, name } => json!({
-                "id": id,
-                "name": name,
             }),
         }
     }

@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use sigil_core::{
-    AdapterView, AgentRecord, AuthToken, AuthTokenSummary, ChatTurn, InvokeStarted, Policy,
-    ProviderView, SessionRecord, StoredEvent,
+    AgentRecord, AuthToken, AuthTokenSummary, ChatTurn, InvokeStarted, Policy, ProviderView,
+    SessionRecord, StoredEvent,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -187,21 +187,4 @@ pub struct EventReplayParams {
     pub after: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateAdapter {
-    #[serde(default)]
-    pub id: Option<String>,
-    pub kind: String,
-    pub enabled: bool,
-    pub config: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateAdapter {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub config: Option<Value>,
 }
